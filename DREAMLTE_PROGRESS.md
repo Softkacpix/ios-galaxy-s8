@@ -210,11 +210,11 @@ panfrost compiler is the realistic base.
 ioctl ABI and libdrm; they must be built as Mach-O arm64 for iOS 16 with the
 iOS SDK, which is not on this machine.
 
-First step that can be built and tried here: a small Mach-O arm64 test client
-that opens `S8GPU`, creates a buffer object, maps it, submits a Panfrost job
-chain and reads the result. It needs an ad-hoc-signed binary for the iOS root
-and the same `IOServiceOpen` path the kernel driver already logs; it proves the
-userspace ABI end to end before a compiler is ported.
+The smallest next step is a Mach-O arm64 test client that opens `S8GPU`,
+creates a buffer object, maps it, submits a Panfrost job chain and reads the
+result. It proves the userspace ABI end to end before a compiler is ported. It
+also needs the iOS SDK (IOKit headers, codesign) and a way to start a binary on
+the iOS root, so it cannot be built or run from here yet.
 
 ## Next
 
