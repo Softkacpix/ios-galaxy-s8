@@ -11,9 +11,24 @@ shader.
   compiles it with Mesa's panfrost compiler for arch 6 (Bifrost, Mali-G71,
   product 0x60). The shader writes one constant colour to render target 0.
   Copied from a Mesa 24.1.7 tree (`src/panfrost/compiler/`).
-- `s8gpu_clear_shader.bin`: the compiled shader, 192 bytes, G71 quirks
+- `s8gpu_clear_shader.bin`: the compiled fragment shader, 192 bytes, G71 quirks
   (no fp32 transcendentals, limited CLPER). `bifrost-clear-rgb.h` is the same
   data as a C array for the kernel.
+- `s8gpu_vs_shader.bin`: the compiled vertex shader, 144 bytes. It reads one
+  `vec2` attribute (location 0) and writes it to `gl_Position` with z = 0,
+  w = 1. Three vertices at -1,-1 / 3,-1 / -1,3 cover the screen.
+  `bifrost-vs-tri.h` is the same data as a C array.
+
+## Vertex shader notes (found the hard way)
+
+- `gl_VertexID` does not compile for arch 6: Mesa asserts that `malloc_idvs`
+  (a Valhall-only path) is set when the shader reads the vertex ID. Use an
+  attribute instead.
+- `bifrost_preprocess_nir` turns the `gl_Position` write into
+  `load_viewport_scale` / `load_viewport_offset` intrinsics, which the full
+  driver lowers to uniform loads. The tool has no uniforms, so it rewrites
+  both intrinsics to scale 1 and offset 0. The shader then writes clip space
+  and the hardware does the viewport transform.
 - `v6-genxml.xml`: Mesa's Bifrost (v6) struct definitions, the reference for
   the job stream: `Job Header`, `Draw`, `Render Target`, `Tiler Context`,
   `Tiler Heap`, `Fragment Job Payload`.
@@ -34,6 +49,35 @@ meson setup build mesa -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms=
 ninja -C build src/panfrost/compiler/bifrost_blob
 build/src/panfrost/compiler/bifrost_blob 0.0 0.6 0.2 > s8gpu_clear_shader.bin
 ```
+
+## Descriptor values for the job chain (Mesa v6 / Bifrost)
+
+From `v6.xml` and `pan_desc.c`, for a 64x64 RGBA8 linear render target:
+
+- Job header word 4: `1 | (type << 1) | (1 << 16)`. Types: vertex 5, tiler 7,
+  fragment 9, write value 2.
+- `Invocation`: invocations - 1 in word 0; `thread_group_split = 2`
+  (`MALI_SPLIT_MIN_EFFICIENT`) at bit 28 of word 1.
+- `Primitive`: draw mode 8 (triangles), index type 0, first provoking vertex
+  and both depth culls set, `job_task_split = 6`; index count - 1 in word 3.
+- `Tiler Context`: hierarchy mask 0x4 for 64x64 (one 64x64 bin), sample
+  pattern 0, fb size - 1 in word 3, heap pointer in words 6-7. Words 8..47
+  (weights, state) stay 0.
+- `Tiler Heap`: size at word 1, base at 2-3, bottom at 4-5, top at 6-7.
+- `Framebuffer Parameters`: pre/post frame shader mode 0 (never); size - 1 in
+  word 8; bounds in words 9 and 10; word 11 = tie-break 2 << 6, effective
+  tile size log2 8 << 9, render target count - 1 << 19, colour buffer
+  allocation (bytes >> 10) << 24; word 12 = Z internal format D24 << 16;
+  tiler context pointer in words 14-15.
+- `Render Target` (64 bytes after that): word 0 = internal format R8G8B8A8
+  (1) << 26; word 1 = write enable 1, writeback format R8G8B8A8 (19) << 3,
+  block format linear (2) << 10, dithering 1 << 15, swizzle XYZW << 16;
+  frame buffer base in words 8-9, row stride in word 10.
+- `Fragment Job Payload`: bounds in 16x16 tiles in words 0 and 1; framebuffer
+  pointer in words 2-3.
+
+Both `Draw` blocks in a tiler job point State at the *fragment* renderer
+state; the vertex job (or an indexed vertex job) carries the vertex state.
 
 ## What is still missing for the GPU to draw
 
