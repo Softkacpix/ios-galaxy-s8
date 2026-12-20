@@ -118,7 +118,32 @@ make-boot.sh kernel.development.a5xelte BOOT.img out.img debug=0xc serial=3 \
 4. `s8gpu=4`: the `S8GPU` service is registered for the Panfrost user client.
 5. `s8g3d=546000` raises the clock to 546 MHz when the steps above pass.
 
-Not built yet: the kernel needs the macOS CI run (`xnu.yml`).
+### Results on the phone (2026-12-20, CI run 50658205549, `gpu-bringup`)
+
+All four steps ran on the SM-G950F with the CI kernel, booted with the
+`s8gpu=N` arg added to the earlier working boot-args:
+
+```
+S8GPU: pd_g3d config 0xf status 0x3000f
+S8GPU: GPU_ID 0x60a00001 (arch 6.0 product 0x60a0 r0p0 status 1)
+S8GPU: shader present 0x17771777 ... AS 0xff JS 0x7 max_threads 384
+s8gpu=2: reset done; power up: L2 ok, shaders ok, tiler ok
+s8gpu=3: job irq raw 0x2, JS1 status 0, mmu irq raw 0, AS0 fault 0,
+         target 0xcafebabe (THE GPU WROTE IT)
+S8GPU: service registered, GPU_ID 0x60a00001        (s8gpu=4)
+```
+
+iOS still reaches SpringBoard with the GPU driver in the kernel, so the
+probe, the power-up and the job path do not disturb the rest of the boot.
+
+Known limits found here:
+
+- The ACPM mailbox does not answer (`mbox timeout`), so `s8g3d=` finds no
+  fvmap rate and skips it. The GPU keeps running at its 260 MHz default PLL.
+- `s8_cpufreq_start()` still logs every boot. The G3D request path is inert
+  until the mailbox works.
+- iOS userland does not use `S8GPU` yet: Metal needs a Mesa/Panfrost layer
+  behind this user client.
 
 ## Next
 
