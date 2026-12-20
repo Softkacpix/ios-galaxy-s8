@@ -90,6 +90,36 @@ to the pmsg zone and read from TWRP as `/sys/fs/pstore/pmsg-ramoops-0`.
   SwapBegin never completed. **Boot 19 (`sweetfb_native=1`, 1440x2960): iOS
   lock screen on the Galaxy S8**, one CPU, CPU rendering, ~15 min to reach it.
 
+## GPU bring-up (2026-12-20)
+
+- Patches 0126-0136 add the S8 GPU path taken from the `s8-network` branch:
+  the ACPM G3D clock (`s8g3d=kHz`, `bsd/dev/s8_cpufreq.c`), the Mali-G71
+  probe (`bsd/dev/s8_gpu.c`, boot-arg `s8gpu=N`) and the Panfrost user client
+  (`iokit/Kernel/arm/S8GPU.cpp`, service starts with `s8gpu=4`).
+- `0128-dreamlte-present-timing` is left out: the local `0125` already has it.
+- Map: GPU 0x13900000, CMU_G3D 0x13800000, PMU 0x16480000, power domain
+  PD_G3D 0x40e0. Register layout follows mainline panfrost.
+- `s8_gpu.c` touches the GPU only when PD_G3D status reads 0xf, as S-Boot
+  leaves it.
+
+Test order (one boot image per step, same base args):
+
+```
+make-boot.sh kernel.development.a5xelte BOOT.img out.img debug=0xc serial=3 \
+  cpus=1 keepsyms=1 sweetfb_native=1 s8g3d=455000 s8gpu=1
+```
+
+1. `s8gpu=1`: expect `S8GPU: pd_g3d config ... status 0x3000f`, `GPU_ID
+   0x60a00001`, `shader present 0x17771777`.
+2. `s8gpu=2`: soft reset and L2/shader/tiler power up, expect `power up: L2
+   ok ... shaders ok ... tiler ok`.
+3. `s8gpu=3`: one WRITE_VALUE job, expect `target 0xcafebabe (THE GPU WROTE
+   IT)`.
+4. `s8gpu=4`: the `S8GPU` service is registered for the Panfrost user client.
+5. `s8g3d=546000` raises the clock to 546 MHz when the steps above pass.
+
+Not built yet: the kernel needs the macOS CI run (`xnu.yml`).
+
 ## Next
 
 1. CI kernel build; first boot target: loader log + XNU entry marker, then the
