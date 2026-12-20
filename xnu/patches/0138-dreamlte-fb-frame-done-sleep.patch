@@ -1,0 +1,53 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -337,6 +337,12 @@
+  */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ static vm_offset_t sweet_fb_decon;
++/* 26 MHz timebase: 16.7 ms is about 434200 ticks */
++#define SWEET_FB_TICKS_PER_US     26ULL
++#define SWEET_FB_FD_MIN_TICKS     200000ULL        /* 8 ms */
++#define SWEET_FB_FD_MAX_TICKS     650000ULL        /* 25 ms */
++static uint64_t sweet_fb_fd_stamp;                 /* last frame-done, 0 = none */
++static uint64_t sweet_fb_fd_period;                /* ticks per panel frame */
+ 
+ static void
+ sweet_fb_wait_frame_done(void)
+@@ -350,9 +356,37 @@
+ 	}
+ 	volatile uint32_t *pend = (volatile uint32_t *)(sweet_fb_decon + 0x4c);
+ 	*pend = 1u << 13;
++	/*
++	 * DECON fetches the panel at a steady 60 Hz. Once one frame start is
++	 * seen, the next one is known: sleep out the bulk of the gap (IOSleep
++	 * does not burn the CPU, the poll below did) and poll for the last
++	 * millisecond.
++	 */
++	if (sweet_fb_fd_stamp != 0 && sweet_fb_fd_period != 0) {
++		uint64_t now = mach_absolute_time();
++		uint64_t next = sweet_fb_fd_stamp + sweet_fb_fd_period;
++		if (next > now + 2 * SWEET_FB_TICKS_PER_US * 1000) {
++			uint64_t us = (next - now) / SWEET_FB_TICKS_PER_US;
++			if (us > 20000) {
++				us = 20000;
++			}
++			IOSleep((unsigned)(us / 1000));    /* leave about 1 ms to poll */
++		}
++	}
+ 	for (int i = 0; i < 200 && !(*pend & (1u << 13)); i++) {
+ 		IODelay(100);
+ 	}
++	if (*pend & (1u << 13)) {
++		uint64_t t = mach_absolute_time();
++		if (sweet_fb_fd_stamp != 0) {
++			uint64_t d = t - sweet_fb_fd_stamp;
++			if (d > SWEET_FB_FD_MIN_TICKS && d < SWEET_FB_FD_MAX_TICKS) {
++				sweet_fb_fd_period = sweet_fb_fd_period != 0 ?
++				    (sweet_fb_fd_period * 3 + d) / 4 : d;
++			}
++		}
++		sweet_fb_fd_stamp = t;
++	}
+ }
+ #endif
+ 
