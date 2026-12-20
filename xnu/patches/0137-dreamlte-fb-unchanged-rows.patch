@@ -8,18 +8,23 @@
  	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
  	uint64_t      fMinGap;        /* 1/hz in timebase ticks */
  
-@@ -225,6 +226,10 @@
+@@ -225,6 +226,15 @@
  	if (fPresentLock == NULL) {
  		return false;
  	}
-+	int diff = 1;
++	/*
++	 * Off by default: measured on the phone the boot-time frames changed
++	 * every row, so the hash pass only added about 2.5 ms per frame. It is
++	 * kept for a static screen test (sweetfb_diff=1).
++	 */
++	int diff = 0;
 +	PE_parse_boot_argn("sweetfb_diff", &diff, sizeof(diff));
 +	fDiff = diff != 0;
 +	IOLog("SWEET FB: unchanged-row skip %s (sweetfb_diff=%d)\n", fDiff ? "on" : "off", diff);
  	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
  
  	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
-@@ -349,6 +354,76 @@
+@@ -349,6 +359,76 @@
  static uint32_t sweet_fb_swaps_logged;
  static uint64_t sweet_fb_swap_count;
  
@@ -96,7 +101,7 @@
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
   * A swap only records the frame: copying 10 MB into the panel on every
-@@ -382,6 +457,34 @@
+@@ -382,6 +462,34 @@
  {
  	uint32_t mask = get32(rec, 0x104);
  	uint64_t t0 = mach_absolute_time();
@@ -131,7 +136,7 @@
  	IOLockLock(fPresentLock);
  #if defined(DREAMLTE)
  	sweet_fb_wait_frame_done();
-@@ -474,10 +577,47 @@
+@@ -474,10 +582,47 @@
  		if (src != 0 && bpe == 4) {
  			bytes += (uint64_t)w * 4 * (uint64_t)h;
  			layers++;
@@ -183,7 +188,7 @@
  			}
  		}
  		s->release();
-@@ -492,9 +632,12 @@
+@@ -492,9 +637,12 @@
  		bytes_t += bytes;
  		layers_t += layers;
  		if (++n == 60) {
@@ -198,7 +203,7 @@
  		}
  	}
  	IOLockUnlock(fPresentLock);
-@@ -646,6 +789,7 @@
+@@ -646,6 +794,7 @@
  				fFB->fPowerOff = off;
  				fFB->fFadeStep = 0;
  				fFB->fDirty = true;     /* on: redraw the latest frame */

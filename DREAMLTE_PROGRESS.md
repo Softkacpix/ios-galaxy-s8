@@ -182,14 +182,31 @@ So every presented frame costs the CPU about 17 ms: 8.2 ms copying a
 the panel fetch). At 30 Hz this is most of one core, taken away from iOS.
 
 Patch 0137 (`iokit/Kernel/arm/SweetFramebuffer.cpp`) adds the unchanged-row
-skip (`sweetfb_diff`, default on): the present keeps one hash and one owner
-surface id per panel row, re-hashes each row of the new frame and copies only
-the rows whose content differs from what is on the panel. A static screen then
-costs one pass over the source rows (about 2-3 ms) and no panel write; a
-changing screen pays the extra pass on top of the normal copy. The store is
-dropped when the layer set, a layer rectangle or the display power state
-changes. The `present x60` log line now also prints skipped rows, total rows
-and the compare time, so one boot measures the win.
+skip (`sweetfb_diff`, **off by default**): the present keeps one hash per
+panel row, re-hashes each row of the new frame and copies only the rows whose
+content differs from what is on the panel. The store is dropped when the layer
+set, a layer rectangle or the display power state changes, and frames that
+change most rows turn the skip off for the next eight presents. The
+`present x60` log line also prints skipped rows, total rows and the compare
+time.
+
+Measured on the phone (boot image `boot-diff3.img`, 1 GiB kernel):
+
+```
+diff: 0/23680 rows skipped, compare 2612 us/60     view 1
+copy 9608 us, 15817 KB
+diff: 0/20720 rows skipped, compare 2281 us/60     view 2
+copy 9773 us, 16650 KB
+diff: 0/23680 rows skipped, compare 2616 us/60     view 3
+copy 9915 us, 16650 KB
+```
+
+No row ever matched: the boot-time frames (SpringBoard starting, spinners,
+process launch) change every row, so the skip only added its 2.3-2.6 ms read
+on top of the 8.2-9.9 ms copy. It stays available as `sweetfb_diff=1` for a
+test on an idle screen, but it is not a win for animation, which is where the
+UI feels slow. The copy and the 7-12 ms frame-start wait are unchanged from the
+earlier kernel.
 
 ## GPU userspace: what is missing (2026-12-20)
 
