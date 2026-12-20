@@ -145,6 +145,77 @@ Known limits found here:
 - iOS userland does not use `S8GPU` yet: Metal needs a Mesa/Panfrost layer
   behind this user client.
 
+## RAM size (2026-12-20)
+
+`tools/mkadt_dreamlte.py` sets the XNU RAM window (`/chosen/dram-base`
+`0x880000000`, `dram-size`). It was 512 MiB. Measured on the phone with one
+boot image per size (same kernel, `s8gpu=4`):
+
+| dram-size | `vm_page_bootstrap` free | free pages at end of boot | result |
+| --- | --- | --- | --- |
+| 512 MiB (old) | 118612 (463 MiB) | 2000-4000 (8-16 MiB), compressor growing | boots |
+| 1 GiB | 247673 (967 MiB) | 23613 (92 MiB), compressor 0 | **boots, new default** |
+| 1.25 GiB | 78944 (308 MiB) | 3014 (12 MiB) | boots, but less RAM than 1 GiB |
+| 1.5 GiB | - | - | reset to TWRP, no new kernel log |
+| 2 GiB | - | - | reset to TWRP, no new kernel log |
+
+The 1.25 GiB boot log shows the cause: the fixed kernel VA ranges (24 GiB
+zones, 16-20 GiB compressor, kmem ranges) fill the 112 GiB kernel address
+space ("97 maps, 204 entries and 512 holes available", ranges end at
+`0xfffffffbffdfc000`), so the VM bootstrap gets few pages and many are wired.
+`zsize=512` did not change it. A larger window needs those ranges capped or a
+larger kernel VA space first.
+
+Flash: `boot-mem1g.img` (16,848,912 bytes).
+
+## Display present cost (2026-12-20)
+
+Measured on the phone (`sweetlog-gpu4.txt`, 1 GiB kernel, `sweetfb_hz=30`):
+
+```
+SWEET FB: present x60 avg: lock+wait 9214 us, copy 8212 us, 16095 KB, 58 layer-copies/60
+```
+
+So every presented frame costs the CPU about 17 ms: 8.2 ms copying a
+1440x2960 BGRA layer into the write-combined panel memory (about 2 GB/s) and
+9.2 ms in the in-kernel wait for the DECON frame start (the copy must not race
+the panel fetch). At 30 Hz this is most of one core, taken away from iOS.
+
+Patch 0137 (`iokit/Kernel/arm/SweetFramebuffer.cpp`) adds the unchanged-row
+skip (`sweetfb_diff`, default on): the present keeps one hash and one owner
+surface id per panel row, re-hashes each row of the new frame and copies only
+the rows whose content differs from what is on the panel. A static screen then
+costs one pass over the source rows (about 2-3 ms) and no panel write; a
+changing screen pays the extra pass on top of the normal copy. The store is
+dropped when the layer set, a layer rectangle or the display power state
+changes. The `present x60` log line now also prints skipped rows, total rows
+and the compare time, so one boot measures the win.
+
+## GPU userspace: what is missing (2026-12-20)
+
+The kernel side is done: `s8_gpu.c` proves the GPU executes a job (0xCAFEBABE
+written by the GPU), and `S8GPU.cpp` answers the Panfrost DRM requests
+(`CREATE_BO`, `MMAP_BO`, `SUBMIT`, `GET_PARAM`, `GET_BO_OFFSET`, `MADVISE`) with
+one address space and page tables per client task. What is left is the
+userspace half, and it cannot be built in this repository:
+
+- iOS has no Metal or OpenGL ES implementation for a non-Apple GPU. Metal is
+the only way UIKit/CoreAnimation draws, so a Metal driver (or a Mesa panfrost
+with a Metal entry point in front of it) must exist before any app can render
+on the Mali.
+- That driver needs a shader compiler: Metal IR (or GLSL/SPIR-V) to Bifrost
+binaries. Bifrost is not a shader ISA a program can emit by hand; Mesa's
+panfrost compiler is the realistic base.
+- Mesa and the panfrost userspace are macOS/Linux sources with a Linux DRM
+ioctl ABI and libdrm; they must be built as Mach-O arm64 for iOS 16 with the
+iOS SDK, which is not on this machine.
+
+First step that can be built and tried here: a small Mach-O arm64 test client
+that opens `S8GPU`, creates a buffer object, maps it, submits a Panfrost job
+chain and reads the result. It needs an ad-hoc-signed binary for the iOS root
+and the same `IOServiceOpen` path the kernel driver already logs; it proves the
+userspace ABI end to end before a compiler is ported.
+
 ## Next
 
 1. CI kernel build; first boot target: loader log + XNU entry marker, then the

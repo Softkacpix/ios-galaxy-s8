@@ -1,0 +1,223 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ec6b9da..9d453f4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -122,6 +122,7 @@ public:
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	IOLock       *fPresentLock;   /* one panel copy at a time */
++	bool          fDiff;          /* skip unchanged rows (sweetfb_diff) */
+ 	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
+ 	uint64_t      fMinGap;        /* 1/hz in timebase ticks */
+ 
+@@ -225,6 +226,10 @@ AppleCLCD::start(IOService *provider)
+ 	if (fPresentLock == NULL) {
+ 		return false;
+ 	}
++	int diff = 1;
++	PE_parse_boot_argn("sweetfb_diff", &diff, sizeof(diff));
++	fDiff = diff != 0;
++	IOLog("SWEET FB: unchanged-row skip %s (sweetfb_diff=%d)\n", fDiff ? "on" : "off", diff);
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -349,6 +354,85 @@ sweet_fb_wait_frame_done(void)
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
++/*
++ * Most presents repeat large parts of the previous frame: backboardd swaps
++ * often and CoreAnimation mostly changes a small area (a clock, a spinner, a
++ * screen that is idle). Comparing one hash per row costs a read of the rows
++ * (the copy would read them too), and a row that did not change needs no
++ * 5.7 KB write into the write-combined panel memory. Rows that changed are
++ * copied as before. The store is dropped whenever the layer set or a layer
++ * rectangle changes, and on display off/on, so the panel cannot keep stale
++ * pixels.
++ */
++#define SWEET_FB_DIFF_MAX_H      (4096)
++
++/*
++ * What is on the panel now: for every panel row, the hash of the row bytes
++ * and the surface id that wrote them. Surface ids matter because iOS
++ * alternates two or three buffers for one layer: a row of this surface that
++ * equals its own previous frame is still wrong on the panel if the other
++ * buffer is shown now.
++ */
++static uint64_t *sDiffHash;
++static uint32_t *sDiffOwner;
++static uint32_t sDiffHeight;
++static uint32_t sDiffShape[1 + SWEET_FB_LAYERS * 7];  /* mask, then per layer id + rects */
++static bool sDiffShapeValid;
++static uint64_t sDiffSkipped, sDiffRows, sDiffHashNs;
++
++static inline uint64_t
++sweet_fb_row_hash(const uint8_t *p, size_t len)
++{
++	uint64_t v = 0xcbf29ce484222325ULL ^ len;
++	size_t i = 0;
++
++	for (; i + 8 <= len; i += 8) {
++		uint64_t x;
++		memcpy(&x, p + i, 8);
++		v = (v ^ x) * 0x100000001b3ULL;
++	}
++	for (; i < len; i++) {
++		v = (v ^ p[i]) * 0x100000001b3ULL;
++	}
++	return v;
++}
++
++/* Forget what is on the panel: the next present copies every row. */
++static void
++sweet_fb_diff_reset(void)
++{
++	sDiffShapeValid = false;
++	if (sDiffOwner != NULL) {
++		bzero(sDiffOwner, sizeof(uint32_t) * sDiffHeight);
++	}
++}
++
++/* Room for one hash and one owner per panel row; false if out of memory. */
++static bool
++sweet_fb_diff_size(uint32_t height)
++{
++	if (height == 0 || height > SWEET_FB_DIFF_MAX_H) {
++		return false;
++	}
++	if (sDiffHash == NULL || sDiffHeight != height) {
++		IOFreeData(sDiffHash, sizeof(uint64_t) * sDiffHeight);
++		IOFreeData(sDiffOwner, sizeof(uint32_t) * sDiffHeight);
++		sDiffHash = (uint64_t *)IOMallocData(sizeof(uint64_t) * height);
++		sDiffOwner = (uint32_t *)IOMallocData(sizeof(uint32_t) * height);
++		sDiffHeight = height;
++		if (sDiffHash == NULL || sDiffOwner == NULL) {
++			IOFreeData(sDiffHash, sizeof(uint64_t) * height);
++			IOFreeData(sDiffOwner, sizeof(uint32_t) * height);
++			sDiffHash = NULL;
++			sDiffOwner = NULL;
++			sDiffHeight = 0;
++			return false;
++		}
++		bzero(sDiffOwner, sizeof(uint32_t) * height);
++	}
++	return true;
++}
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+@@ -381,10 +465,35 @@ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	uint64_t t0 = mach_absolute_time();
++
++	/* A new layer set or new layer rectangles make the kept rows unsafe. */
++	if (fDiff) {
++		uint32_t shape[1 + SWEET_FB_LAYERS * 7];
++		shape[0] = mask;
++		for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++			uint32_t *o = &shape[1 + 7 * layer];
++			o[0] = get32(rec, 0x54 + 4 * layer);
++			o[1] = get32(rec, 0x64 + 16 * layer + 0);
++			o[2] = get32(rec, 0x64 + 16 * layer + 4);
++			o[3] = get32(rec, 0xc4 + 16 * layer + 0);
++			o[4] = get32(rec, 0xc4 + 16 * layer + 4);
++			o[5] = get32(rec, 0xc4 + 16 * layer + 8);
++			o[6] = get32(rec, 0xc4 + 16 * layer + 12);
++		}
++		if (!sDiffShapeValid || memcmp(shape, sDiffShape, sizeof(shape)) != 0) {
++			sweet_fb_diff_reset();
++			memcpy(sDiffShape, shape, sizeof(shape));
++			sDiffShapeValid = true;
++		}
++	}
+ 	IOLockLock(fPresentLock);
+ #if defined(DREAMLTE)
+ 	sweet_fb_wait_frame_done();
+ #endif
++	uint64_t t1 = mach_absolute_time();
++	uint64_t bytes = 0;
++	uint32_t layers = 0;
+ 
+ 
+ 	if (!fConsolePaused) {
+@@ -468,14 +577,65 @@ AppleCLCD::present(const uint8_t *rec)
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
++			bytes += (uint64_t)w * 4 * (uint64_t)h;
++			layers++;
++			const uint8_t *src_row;
++			uint8_t *dst_row;
++			int32_t i;
++			/* the row store is keyed by panel row: full-width, left edge */
++			bool skip_ok = fDiff && dx == 0 && (uint32_t)w * 4 == fRowBytes &&
++			    sweet_fb_diff_size(fHeight);
++
++			if (!skip_ok) {
++				for (int32_t y = 0; y < h; y++) {
++					src_row = (const uint8_t *)(src + s->offset +
++					    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++					dst_row = (uint8_t *)(fPixels +
++					    (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
++					memcpy(dst_row, src_row, (size_t)w * 4);
++				}
++			} else {
++				uint64_t t0 = mach_absolute_time(), ns;
++				for (int32_t y = 0; y < h; y++) {
++					src_row = (const uint8_t *)(src + s->offset +
++					    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++					dst_row = (uint8_t *)(fPixels +
++					    (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
++					uint64_t hh = sweet_fb_row_hash(src_row, (size_t)w * 4);
++					i = dy + y;
++					if (sDiffOwner[i] == id && sDiffHash[i] == hh) {
++						sDiffSkipped++;
++						continue;
++					}
++					sDiffOwner[i] = id;
++					sDiffHash[i] = hh;
++					memcpy(dst_row, src_row, (size_t)w * 4);
++				}
++				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++				sDiffHashNs += ns;
++				sDiffRows += (uint64_t)h;
+ 			}
+ 		}
+ 		s->release();
+ 	}
++	{
++		static uint64_t n, wait_t, copy_t, bytes_t, layers_t;
++		uint64_t t2 = mach_absolute_time(), ns;
++		absolutetime_to_nanoseconds(t1 - t0, &ns);
++		wait_t += ns;
++		absolutetime_to_nanoseconds(t2 - t1, &ns);
++		copy_t += ns;
++		bytes_t += bytes;
++		layers_t += layers;
++		if (++n == 60) {
++			IOLog("SWEET FB: present x60 avg: lock+wait %llu us, copy %llu us, %llu KB, %llu layer-copies/60, "
++			    "diff: %llu/%llu rows skipped, compare %llu us/60\n",
++			   wait_t / 60000, copy_t / 60000, bytes_t / 60 / 1024, layers_t,
++			   sDiffSkipped, sDiffRows, sDiffHashNs / 60000);
++			n = wait_t = copy_t = bytes_t = layers_t = 0;
++			sDiffSkipped = sDiffRows = sDiffHashNs = 0;
++		}
++	}
+ 	IOLockUnlock(fPresentLock);
+ }
+ 
+@@ -625,6 +785,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				sweet_fb_diff_reset(); /* the fade wrote black: no rows are kept */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");

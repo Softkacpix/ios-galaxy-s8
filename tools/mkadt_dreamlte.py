@@ -21,9 +21,12 @@ import adt
 import mkadt
 
 DRAM_BASE = 0x880000000
-# 512 MiB, the A5XELTE-proven size: with the whole 2 GiB bank the first S8
-# boot panicked in kmem_range_init (kernel VA claims in the 39-bit 4K layout).
-DRAM_SIZE = 0x20000000
+# 1 GiB of the 2 GiB high bank. Measured on the phone (2026-12-20): 512 MiB
+# kept 118612 pages (463 MiB) and only ~8-16 MiB free at the end of boot; 1 GiB
+# gives 247673 pages (967 MiB) and ~92 MiB free, compressor idle. 1.25 GiB
+# booted but the fixed kernel VA ranges (24 GiB zones, 20 GiB compressor) left
+# only 308 MiB usable; 1.5 and 2 GiB reset to recovery with no kernel log.
+DRAM_SIZE = 0x40000000
 FB_PHYS, FB_W, FB_H = 0xcc000000, 1440, 2960
 TIMEBASE = 26000000
 
