@@ -31,6 +31,7 @@ def main():
         if want and macro not in want:
             continue
         size = re.search(r'\bsize="(\d+)"', attrs)
+        size = size.group(1) if size else None
         bits = 0
         print(f'/* {name} */')
         for f in re.finditer(
