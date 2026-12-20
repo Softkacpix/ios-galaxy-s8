@@ -131,7 +131,7 @@
  	IOLockLock(fPresentLock);
  #if defined(DREAMLTE)
  	sweet_fb_wait_frame_done();
-@@ -474,10 +577,48 @@
+@@ -474,10 +577,47 @@
  		if (src != 0 && bpe == 4) {
  			bytes += (uint64_t)w * 4 * (uint64_t)h;
  			layers++;
@@ -144,8 +144,7 @@
 +			int32_t i;
 +			/* the row store is keyed by panel row: full-width, left edge */
 +			bool skip_ok = fDiff && sDiffBypass == 0 && dx == 0 &&
-+			    (uint32_t)w * 4 == fRowBytes && sDiffValid &&
-+			    sweet_fb_diff_size(fHeight);
++			    (uint32_t)w * 4 == fRowBytes && sweet_fb_diff_size(fHeight);
 +
 +			if (!skip_ok) {
 +				for (int32_t y = 0; y < h; y++) {
@@ -165,7 +164,7 @@
 +					    (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
 +					uint64_t hh = sweet_fb_row_hash(src_row, (size_t)w * 4);
 +					i = dy + y;
-+					if (sDiffHash[i] == hh) {
++					if (sDiffValid && sDiffHash[i] == hh) {
 +						sDiffSkipped++;
 +						continue;
 +					}
@@ -184,7 +183,7 @@
  			}
  		}
  		s->release();
-@@ -492,9 +633,12 @@
+@@ -492,9 +632,12 @@
  		bytes_t += bytes;
  		layers_t += layers;
  		if (++n == 60) {
@@ -199,7 +198,7 @@
  		}
  	}
  	IOLockUnlock(fPresentLock);
-@@ -646,6 +790,7 @@
+@@ -646,6 +789,7 @@
  				fFB->fPowerOff = off;
  				fFB->fFadeStep = 0;
  				fFB->fDirty = true;     /* on: redraw the latest frame */
