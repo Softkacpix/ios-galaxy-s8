@@ -208,6 +208,31 @@ test on an idle screen, but it is not a win for animation, which is where the
 UI feels slow. The copy and the 7-12 ms frame-start wait are unchanged from the
 earlier kernel.
 
+Patch 0138 makes that wait sleep instead of spin: DECON fetches the panel at a
+steady 60 Hz, so after two frame-done events the next one is predicted and
+`IOSleep` covers the gap, with a poll for the last millisecond. Measured on the
+phone (`boot-sleep.img`): the wait wall time stays at 9270 us (it is a wait),
+the CPU split stays near user 65% / system 34% per core, which the load line
+cannot separate from noise, and the boot is healthy (SpringBoard, Preferences,
+150 tasks). No regression; the spin no longer holds a core busy while it
+waits.
+
+## GPU shader compiler (2026-12-20)
+
+Mesa 24.1.7's panfrost compiler builds on this Linux machine without any
+Apple toolchain, and now produces a real Bifrost blob for this GPU (arch 6,
+Mali-G71, product 0x60): `tools/gpu/s8gpu_clear_shader.bin`, 192 bytes, a
+fragment shader that writes one constant colour to render target 0. The tool,
+the build recipe and Mesa's v6 struct definitions are in `tools/gpu/`.
+
+That removes the shader-compiler blocker for GPU rendering. What is left is the
+job chain around the shader, built by hand from the v6 definitions:
+WRITE_VALUE (tiler heap start) -> TILER (tiler context, heap, polygon list with
+one full-screen triangle) -> FRAGMENT (draw descriptor with the shader and
+framebuffer, render target, framebuffer parameters) into panel memory. The same
+draw with a texture descriptor is the GPU copy that would replace the CPU
+`memcpy` in `SweetFramebuffer.cpp`.
+
 ## GPU userspace: what is missing (2026-12-20)
 
 The kernel side is done: `s8_gpu.c` proves the GPU executes a job (0xCAFEBABE
