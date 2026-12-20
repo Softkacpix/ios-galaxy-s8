@@ -1,0 +1,287 @@
+--- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.205161660 +0100
+@@ -24,6 +24,8 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
+ 
++#include "s8_gpu_shaders.h"
++
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ 
+@@ -206,6 +208,216 @@
+ 	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
+ }
+ 
++/*
++ * The first real draw (boot-arg s8gpu=5): a vertex job, a tiler job and a
++ * fragment job that paint a 64x64 RGBA8 buffer. The chain follows Mesa's
++ * panfrost v6 layout (bsd/dev/s8_gpu_shaders.h holds the two shaders).
++ */
++#define DESC_VA         0x1004000ULL
++#define TARGET_VA_R     0x1005000ULL
++#define HEAP_VA         0x1009000ULL
++#define HEAP_PAGES      32
++#define RENDER_PAGES    41
++
++#define D_VS_RSD        0x000
++#define D_FS_RSD        0x080
++#define D_VIEWPORT      0x100
++#define D_ATTR          0x140
++#define D_ATTRBUF       0x180
++#define D_HEAP          0x200
++#define D_TILERCTX      0x240
++#define D_FB            0x300
++#define D_RT            0x340
++#define D_VSJOB         0x380
++#define D_TJOB          0x440
++#define D_FJOB          0x540
++#define D_VSBLOB        0x580
++#define D_FSBLOB        0x640
++#define D_VERTS         0x700
++#define D_POSBUF        0x740
++
++static void
++put32(uint32_t *d, unsigned off, uint32_t v)
++{
++	d[off / 4] = v;
++}
++
++static void
++put64(uint32_t *d, unsigned off, uint64_t v)
++{
++	d[off / 4] = (uint32_t)v;
++	d[off / 4 + 1] = (uint32_t)(v >> 32);
++}
++
++static uint32_t
++js_run(vm_offset_t gpu, int js, uint64_t head)
++{
++	wr(gpu, JS(js, JS_HEAD_NEXT_LO), (uint32_t)head);
++	wr(gpu, JS(js, JS_HEAD_NEXT_HI), (uint32_t)(head >> 32));
++	wr(gpu, JS(js, JS_AFFINITY_NEXT_LO), rd(gpu, GPU_SHADER_PRESENT_LO));
++	wr(gpu, JS(js, JS_AFFINITY_NEXT_HI), 0);
++	wr(gpu, JS(js, JS_CONFIG_NEXT), 0u | (8u << 16) | (3u << 8) | (3u << 12));
++	wr(gpu, JS(js, JS_COMMAND_NEXT), 1);            /* START */
++	uint32_t raw = 0;
++	for (int i = 0; i < 20000; i++) {               /* 200 ms */
++		raw = rd(gpu, JOB_INT_RAWSTAT);
++		if (raw & ((1u << js) | (1u << (js + 16)))) {
++			break;
++		}
++		delay(10);
++	}
++	return raw;
++}
++
++static void
++gpu_render_test(vm_offset_t gpu)
++{
++	vm_offset_t mem = 0;
++
++	if (kmem_alloc_contig(kernel_map, &mem, RENDER_PAGES * PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		LOG("render: no contiguous memory");
++		return;
++	}
++	uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)mem));
++	uint64_t *l0 = (uint64_t *)mem, *l1 = l0 + 512, *l2 = l1 + 512, *l3 = l2 + 512;
++	uint32_t *d = (uint32_t *)(mem + 4 * PAGE_SIZE);
++	volatile uint32_t *tgt = (volatile uint32_t *)(mem + 5 * PAGE_SIZE);
++
++	l0[0] = (pa + 1 * PAGE_SIZE) | PTE_TABLE;
++	l1[0] = (pa + 2 * PAGE_SIZE) | PTE_TABLE;
++	l2[(DESC_VA >> 21) & 511] = (pa + 3 * PAGE_SIZE) | PTE_TABLE;
++	for (unsigned i = 4; i < RENDER_PAGES; i++) {
++		uint64_t va = DESC_VA + (uint64_t)(i - 4) * PAGE_SIZE;
++		l3[(va >> 12) & 511] = (pa + i * PAGE_SIZE) | PTE_LEAF;
++	}
++
++	memset(d, 0, PAGE_SIZE);
++	memcpy((char *)d + D_VSBLOB, s8gpu_vs_shader_bin, s8gpu_vs_shader_bin_len);
++	memcpy((char *)d + D_FSBLOB, s8gpu_fs_shader_bin, s8gpu_fs_shader_bin_len);
++
++	/* Renderer states: shader pointer, no textures or samplers, one vertex
++	 * attribute on the vertex stage only. */
++	put64(d, D_VS_RSD + 0x00, DESC_VA + D_VSBLOB);
++	put32(d, D_VS_RSD + 0x0c, 1);                   /* attribute count */
++	put64(d, D_FS_RSD + 0x00, DESC_VA + D_FSBLOB);
++
++	/* Viewport 0..64 with depth 0..1 and a scissor of 0..63. */
++	put32(d, D_VIEWPORT + 0x08, 0x42800000);        /* 64.0f */
++	put32(d, D_VIEWPORT + 0x0c, 0x42800000);
++	put32(d, D_VIEWPORT + 0x14, 0x3f800000);        /* maximum z 1.0f */
++	put32(d, D_VIEWPORT + 0x1c, 63u | (63u << 16));
++
++	/* Attribute 0: RG32F from buffer 0 at offset 0. */
++	put32(d, D_ATTR + 0x00, (1u << 9) | (0xaf5c8u << 10));
++
++	/* Attribute buffer 0: 3 vertices of 8 bytes, no divisor. */
++	put32(d, D_ATTRBUF + 0x00, 1u | (uint32_t)(DESC_VA + D_VERTS));
++	put32(d, D_ATTRBUF + 0x04, 8u | (1u << 24));
++	put32(d, D_ATTRBUF + 0x08, 24);
++
++	/* Tiler heap: empty, bottom at base, top at the end. */
++	put32(d, D_HEAP + 0x04, HEAP_PAGES * PAGE_SIZE);
++	put64(d, D_HEAP + 0x08, HEAP_VA);
++	put64(d, D_HEAP + 0x10, HEAP_VA);
++	put64(d, D_HEAP + 0x18, HEAP_VA + HEAP_PAGES * PAGE_SIZE);
++
++	/* Tiler context: a single 64x64 bin for the 64x64 target. */
++	put32(d, D_TILERCTX + 0x08, 0x4);
++	put32(d, D_TILERCTX + 0x0c, 63u | (63u << 16));
++	put64(d, D_TILERCTX + 0x18, DESC_VA + D_HEAP);
++
++	/* Framebuffer parameters: 64x64, RGBA8, never-clear frame shaders. */
++	put32(d, D_FB + 0x20, 63u | (63u << 16));       /* width and height - 1 */
++	put32(d, D_FB + 0x28, 63u | (63u << 16));       /* bound max */
++	put32(d, D_FB + 0x2c, (2u << 6) | (8u << 9) | (1u << 24));
++	put32(d, D_FB + 0x30, 1u << 16);                /* depth format D24 */
++	put64(d, D_FB + 0x38, DESC_VA + D_TILERCTX);
++
++	/* Render target 0: RGBA8, linear, 256 bytes per row. */
++	put32(d, D_RT + 0x00, 1u << 26);
++	put32(d, D_RT + 0x04, 1u | (19u << 3) | (2u << 10) | (1u << 15) | (0x6c8u << 16));
++	put64(d, D_RT + 0x20, TARGET_VA_R);
++	put32(d, D_RT + 0x28, 64 * 4);
++
++	/* Vertex job: compute-job layout, type 5, next job is the tiler job. */
++	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (1u << 16));
++	put64(d, D_VSJOB + 0x18, DESC_VA + D_TJOB);
++	put32(d, D_VSJOB + 0x20, 2);                    /* 3 vertices */
++	put32(d, D_VSJOB + 0x24, 2u << 28);             /* thread group split */
++	put32(d, D_VSJOB + 0x28, 5u << 26);             /* job task split */
++	put32(d, D_VSJOB + 0x40, 1u | (1u << 1) | (1u << 16) | (1u << 24));
++	put64(d, D_VSJOB + 0x50, DESC_VA + D_POSBUF);   /* position buffer */
++	put64(d, D_VSJOB + 0x78, DESC_VA + D_VS_RSD);   /* vertex state */
++	put64(d, D_VSJOB + 0x80, DESC_VA + D_ATTRBUF);
++	put64(d, D_VSJOB + 0x88, DESC_VA + D_ATTR);
++	put64(d, D_VSJOB + 0xa0, DESC_VA + D_VIEWPORT);
++
++	/* Tiler job: type 7, one triangle, ends the chain. */
++	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (1u << 16));
++	put32(d, D_TJOB + 0x20, 2);
++	put32(d, D_TJOB + 0x24, 2u << 28);
++	put32(d, D_TJOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
++	put32(d, D_TJOB + 0x34, 2);                     /* index count - 1 */
++	put32(d, D_TJOB + 0x40, 0x3f800000);            /* primitive size 1.0f */
++	put64(d, D_TJOB + 0x48, DESC_VA + D_TILERCTX);
++	put32(d, D_TJOB + 0x80, 1u | (1u << 1) | (1u << 16) | (1u << 24));
++	put64(d, D_TJOB + 0x90, DESC_VA + D_POSBUF);
++	put64(d, D_TJOB + 0xb8, DESC_VA + D_FS_RSD);    /* fragment state */
++	put64(d, D_TJOB + 0xe0, DESC_VA + D_VIEWPORT);
++
++	/* Fragment job: type 9, tiles 0..3 in both directions. */
++	put32(d, D_FJOB + 0x10, 1u | (9u << 1) | (1u << 16));
++	put32(d, D_FJOB + 0x20, 3u | (3u << 16));
++	put64(d, D_FJOB + 0x28, DESC_VA + D_FB);
++
++	/* Vertices: -1,-1  3,-1  -1,3 covers the whole clip space. */
++	float *vp = (float *)((char *)d + D_VERTS);
++	vp[0] = -1.0f; vp[1] = -1.0f;
++	vp[2] = 3.0f;  vp[3] = -1.0f;
++	vp[4] = -1.0f; vp[5] = 3.0f;
++
++	tgt[0] = 0x11111111;
++	dcache_civac(mem, RENDER_PAGES * PAGE_SIZE);
++
++	as_wait(gpu);
++	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_FLUSH_MEM);
++	as_wait(gpu);
++	uint64_t transtab = pa | (1u << 2) | 3u;
++	uint64_t memattr = 0x88ULL | (0x8dULL << 8) | (0x88ULL << 16);
++	wr(gpu, MMU_AS0 + AS_TRANSTAB_LO, (uint32_t)transtab);
++	wr(gpu, MMU_AS0 + AS_TRANSTAB_HI, (uint32_t)(transtab >> 32));
++	wr(gpu, MMU_AS0 + AS_MEMATTR_LO, (uint32_t)memattr);
++	wr(gpu, MMU_AS0 + AS_MEMATTR_HI, (uint32_t)(memattr >> 32));
++	wr(gpu, MMU_AS0 + AS_TRANSCFG_LO, 0);
++	wr(gpu, MMU_AS0 + AS_TRANSCFG_HI, 0);
++	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_UPDATE);
++	as_wait(gpu);
++	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
++	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++	LOG("render: AS0 status %#x, descriptors %#llx, target %#llx, heap %#llx",
++	    rd(gpu, MMU_AS0 + AS_STATUS), DESC_VA, TARGET_VA_R, HEAP_VA);
++
++	uint32_t raw1 = js_run(gpu, 1, DESC_VA + D_VSJOB);
++	LOG("render: vertex+tiler irq raw %#x, JS1 status %#x head %#x, AS0 fault %#x at %#x%08x, "
++	    "vjob exception %#x tjob exception %#x", raw1, rd(gpu, JS(1, JS_STATUS)),
++	    rd(gpu, JS(1, JS_HEAD_LO)), rd(gpu, MMU_AS0 + AS_FAULTSTATUS),
++	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO),
++	    d[(D_VSJOB) / 4], d[(D_TJOB) / 4]);
++
++	uint32_t raw0 = js_run(gpu, 0, DESC_VA + D_FJOB);
++	dcache_civac((vm_offset_t)tgt, 64);
++	LOG("render: fragment irq raw %#x, JS0 status %#x head %#x, AS0 fault %#x at %#x%08x, "
++	    "fjob exception %#x", raw0, rd(gpu, JS(0, JS_STATUS)), rd(gpu, JS(0, JS_HEAD_LO)),
++	    rd(gpu, MMU_AS0 + AS_FAULTSTATUS), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI),
++	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO), d[(D_FJOB) / 4]);
++	LOG("render: target words %#x %#x %#x %#x (was 11111111), tiler heap words %#x %#x",
++	    tgt[0], tgt[1], tgt[2], tgt[64 * 63], *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
++	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE + 4));
++	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
++}
++
+ static void
+ gpu_power_up(vm_offset_t gpu)
+ {
+@@ -280,6 +492,9 @@
+ 	if (on >= 3) {
+ 		gpu_first_job(gpu);
+ 	}
++	if (on >= 5) {
++		gpu_render_test(gpu);
++	}
+ }
+ 
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+--- /dev/null
++++ b/bsd/dev/s8_gpu_shaders.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Bifrost shaders for the Galaxy S8 (dreamlte) GPU bring-up, from Mesa 24.1.7
++ * panfrost (tools/gpu in the s8-ci repository). Do not edit by hand.
++ *
++ * s8gpu_vs_shader_bin: vertex shader, one vec2 attribute at location 0 written
++ * to gl_Position as (x, y, 0, 1). Feed it -1,-1  3,-1  -1,3 to cover the
++ * screen.
++ * s8gpu_fs_shader_bin: fragment shader that writes the constant colour
++ * 0.0 0.6 0.2 to render target 0.
++ */
++static const unsigned char s8gpu_vs_shader_bin[] = {
++    0x4a, 0x00, 0x00, 0x20, 0x02, 0x1c, 0xcb, 0x80, 0x23, 0xa0, 0x00, 0xc0,
++    0x08, 0x08, 0x80, 0x30, 0x29, 0x48, 0x00, 0x00, 0x44, 0x58, 0xcb, 0x80,
++    0xb7, 0x65, 0x07, 0x00, 0x00, 0x00, 0x80, 0x01, 0x03, 0x48, 0x83, 0x50,
++    0x88, 0x1f, 0xcb, 0x80, 0x23, 0x7c, 0x02, 0x00, 0x00, 0x00, 0x00, 0xc0,
++    0x71, 0x68, 0x5e, 0x10, 0x00, 0x00, 0x00, 0xf8, 0x03, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++};
++static const unsigned int s8gpu_vs_shader_bin_len = 144;
++
++static const unsigned char s8gpu_fs_shader_bin[] = {
++    0x49, 0x00, 0x00, 0x00, 0x44, 0x18, 0xcb, 0x80, 0x93, 0x65, 0x07, 0xc0,
++    0x0c, 0x00, 0x02, 0x68, 0x29, 0x40, 0x3c, 0x0f, 0x6c, 0x18, 0xcb, 0x80,
++    0xb7, 0x65, 0x07, 0xc0, 0x8c, 0x0f, 0x46, 0x4b, 0x03, 0x05, 0xc3, 0xc0,
++    0x2b, 0x18, 0xcb, 0x80, 0xe3, 0x3d, 0x02, 0x00, 0x00, 0x00, 0x00, 0xc0,
++    0x71, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x03, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x30, 0x29, 0x4d, 0x30, 0x0c, 0x6c, 0x18, 0xcb, 0x80,
++    0xb3, 0x65, 0x07, 0x00, 0x04, 0x00, 0x40, 0x02, 0x21, 0x4d, 0x82, 0x00,
++    0x2c, 0x58, 0xcb, 0x80, 0xb7, 0x65, 0x47, 0x08, 0x00, 0xde, 0xc3, 0x58,
++    0x44, 0xcc, 0xcc, 0xe4, 0xa3, 0x99, 0x99, 0xf1, 0x03, 0x00, 0x30, 0xe0,
++    0x60, 0xa9, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++};
++static const unsigned int s8gpu_fs_shader_bin_len = 192;
