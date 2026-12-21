@@ -1,0 +1,87 @@
+#!/bin/bash
+# Dispatch the xnu build and wait for it.
+#
+# GitHub-hosted macOS runners are short on capacity. A job can sit in the
+# queue for about 15 minutes and then be cancelled before any step runs:
+#   "The job was not acquired by Runner of type hosted even after multiple attempts"
+# That is not a build error. This script detects it and tries the next runner
+# label. A real build error (steps did run) is reported and not retried.
+#
+# Usage: tools/ci-build.sh [label ...]
+#   default labels: macos-15 macos-15-intel
+# Env: REF (branch, default gpu-bringup), OUT (download dir, default ./out-ci),
+#      ROUNDS (passes over the label list, default 3), POLL (seconds, default 20)
+set -u
+
+REF=${REF:-gpu-bringup}
+OUT=${OUT:-out-ci}
+ROUNDS=${ROUNDS:-3}
+POLL=${POLL:-20}
+WORKFLOW=xnu.yml
+
+if [ $# -gt 0 ]; then LABELS=("$@"); else LABELS=(macos-15 macos-15-intel); fi
+
+say() { printf '%s\n' "$*" >&2; }
+ghr() { gh "$@"; }
+
+dispatch() {
+  local label=$1
+  ghr workflow run "$WORKFLOW" --ref "$REF" \
+    -f machine_config=A5XELTE -f kernel_config=DEVELOPMENT \
+    -f keep_going=true -f runs_on="$label" >/dev/null || return 1
+  sleep 5
+  ghr run list --workflow="$WORKFLOW" --branch "$REF" --limit 1 \
+    --json databaseId --jq '.[0].databaseId'
+}
+
+# Prints: no-runner | running | success | failed <exit>
+wait_run() {
+  local id=$1 job state steps runner conclusion
+  while :; do
+    # tab separator: runner_name contains spaces ("GitHub Actions 1000000063")
+    job=$(ghr api "repos/{owner}/{repo}/actions/runs/$id/jobs" --jq \
+      '.jobs[0] | [.status, (.conclusion // "-"), (.runner_name // ""), (.steps|length)] | @tsv' 2>/dev/null)
+    [ -z "$job" ] && { sleep "$POLL"; continue; }
+    IFS=$'\t' read -r state conclusion runner steps <<<"$job"
+    case "$state" in
+      completed)
+        if [ "$conclusion" = success ]; then echo success; return; fi
+        if [ "$steps" = 0 ]; then echo no-runner; return; fi
+        echo "failed"; return
+        ;;
+      *) sleep "$POLL" ;;
+    esac
+  done
+}
+
+rc=1
+for round in $(seq 1 "$ROUNDS"); do
+  for label in "${LABELS[@]}"; do
+    say "== round $round, runner label: $label"
+    id=$(dispatch "$label") || { say "dispatch failed"; continue; }
+    say "run $id queued"
+    result=$(wait_run "$id")
+    case "$result" in
+      success)
+        say "build OK, run $id"
+        rm -rf "$OUT" && mkdir -p "$OUT"
+        ghr run download "$id" -n xnu-kernel -D "$OUT" && rc=0
+        say "kernel in $OUT"
+        exit $rc
+        ;;
+      no-runner)
+        say "run $id: no runner was ever assigned (hosted macOS capacity), trying next label"
+        ;;
+      failed)
+        say "run $id: build failed after steps ran, last log lines:"
+        ghr run view "$id" --log-failed 2>/dev/null | tail -40 >&2
+        exit 1
+        ;;
+      *)
+        say "run $id: no result, trying next label"
+        ;;
+    esac
+  done
+done
+say "no runner was assigned after $ROUNDS rounds; GitHub macOS capacity is the cause, try later"
+exit 1

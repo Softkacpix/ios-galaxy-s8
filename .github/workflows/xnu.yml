@@ -24,9 +24,12 @@ on:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
 
+# Do not cancel queued runs: a queued run is the only thing waiting for a
+# hosted macOS runner, and macOS capacity is short. A new dispatch used to kill
+# the run that was still waiting, so every retry started the queue wait again.
 concurrency:
   group: xnu-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
