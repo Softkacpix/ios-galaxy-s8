@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 17:36:36.532045403 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 19:20:06.693669971 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,312 @@
+@@ -206,6 +208,328 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -176,6 +176,16 @@
 +	put32(d, D_ATTRBUF + 0x08, 8);                   /* stride */
 +	put32(d, D_ATTRBUF + 0x0c, 24);                  /* size in bytes */
 +
++	/* Position varying. The vertex shader writes gl_Position as a varying, so
++	 * the varying list and its buffer must be valid: RGBA32F at the position
++	 * storage, 16 bytes for each of the 3 vertices. Draw.Position points at
++	 * that storage too. */
++	put32(d, D_VARYBUF + 0x00, 1u | (uint32_t)(DESC_VA + D_POSBUF));
++	put32(d, D_VARYBUF + 0x04, 0);                   /* divisor */
++	put32(d, D_VARYBUF + 0x08, 16);                  /* stride */
++	put32(d, D_VARYBUF + 0x0c, 48);                  /* size in bytes */
++	put32(d, D_VARY + 0x00, (1u << 9) | (0xbf5c8u << 10)); /* RGBA32F, buffer 0 */
++
 +	/* Tiler heap: empty, bottom at base, top at the end. */
 +	put32(d, D_HEAP + 0x04, HEAP_PAGES * PAGE_SIZE);
 +	put64(d, D_HEAP + 0x08, HEAP_VA);
@@ -242,16 +252,19 @@
 +	put64(d, D_TJOB + 0xa8, DESC_VA + D_SAMP);
 +	put64(d, D_TJOB + 0xb0, DESC_VA + D_UNIFBUF);   /* push uniforms */
 +	put64(d, D_TJOB + 0xb8, DESC_VA + D_FS_RSD);    /* fragment state */
-+	put64(d, D_TJOB + 0xc0, DESC_VA + D_ATTRBUF);
-+	put64(d, D_TJOB + 0xc8, DESC_VA + D_ATTR);
++	put64(d, D_TJOB + 0xc0, DESC_VA + D_VARYBUF);   /* varying buffers */
++	put64(d, D_TJOB + 0xc8, DESC_VA + D_VARY);      /* varyings */
 +	put64(d, D_TJOB + 0xd0, DESC_VA + D_VARYBUF);   /* varying buffers */
 +	put64(d, D_TJOB + 0xd8, DESC_VA + D_VARY);
 +	put64(d, D_TJOB + 0xe0, DESC_VA + D_VIEWPORT);
 +	put64(d, D_TJOB + 0xf0, DESC_VA + D_TLS);       /* thread storage */
 +
-+	/* Fragment job: type 9, tiles 0..3 in both directions. */
++	/* Fragment job: type 9, tiles 0..3 in both directions. The payload has
++	 * the minimum bound in word 0 and the maximum bound in word 1, each as
++	 * x | y << 16 in 16-pixel tile units. */
 +	put32(d, D_FJOB + 0x10, 1u | (9u << 1) | (1u << 16));
-+	put32(d, D_FJOB + 0x20, 3u | (3u << 16));
++	put32(d, D_FJOB + 0x20, 0);                     /* bound min x 0, y 0 */
++	put32(d, D_FJOB + 0x24, 3u | (3u << 16));       /* bound max x 3, y 3 */
 +	put64(d, D_FJOB + 0x28, DESC_VA + D_FB);
 +
 +	/* Thread storage: no TLS and no workgroup memory, so the WLS instance
@@ -308,6 +321,9 @@
 +	    d[(D_VSJOB) / 4], d[(D_TJOB) / 4],
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE + 4));
++	LOG("render: vjob task %#x fault ptr %#x%08x, fjob task %#x fault ptr %#x%08x",
++	    d[(D_VSJOB) / 4 + 1], d[(D_VSJOB) / 4 + 3], d[(D_VSJOB) / 4 + 2],
++	    d[(D_FJOB) / 4 + 1], d[(D_FJOB) / 4 + 3], d[(D_FJOB) / 4 + 2]);
 +
 +	js_test(gpu, "fragment", 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO), pa);
 +	dcache_civac((vm_offset_t)tgt, 64);
@@ -322,7 +338,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +585,12 @@
+@@ -277,9 +601,12 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
