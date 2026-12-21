@@ -19,11 +19,13 @@ OUT=${OUT:-out-ci}
 ROUNDS=${ROUNDS:-3}
 POLL=${POLL:-20}
 WORKFLOW=xnu.yml
+REPO=${REPO:-Softkacpix/ios-galaxy-s8}
 
 if [ $# -gt 0 ]; then LABELS=("$@"); else LABELS=(macos-15 macos-15-intel); fi
 
 say() { printf '%s\n' "$*" >&2; }
-ghr() { gh "$@"; }
+# -R: gh needs the repo name when the run is not started from a git checkout
+ghr() { gh -R "$REPO" "$@"; }
 
 dispatch() {
   local label=$1
