@@ -1,5 +1,6 @@
---- a/bsd/dev/s8_gpu.c
-+++ b/bsd/dev/s8_gpu.c
+diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
+--- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-22 00:52:04.915018161 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -329,8 +330,9 @@
  }
  
  #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
---- /dev/null	2026-12-20 14:35:25.642527337 +0100
-+++ b/bsd/dev/s8_gpu_shaders.h	2026-12-21 21:45:45.225662794 +0100
+diff -ruN a/bsd/dev/s8_gpu_shaders.h b/bsd/dev/s8_gpu_shaders.h
+--- a/bsd/dev/s8_gpu_shaders.h	1970-01-01 01:00:00.000000000 +0100
++++ b/bsd/dev/s8_gpu_shaders.h	2026-12-22 00:52:04.916878358 +0100
 @@ -0,0 +1,46 @@
 +/* SPDX-License-Identifier: GPL-2.0-only
 + *
