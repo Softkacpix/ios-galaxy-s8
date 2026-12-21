@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 02:08:40.509740127 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 02:22:28.177826529 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,252 @@
+@@ -206,6 +208,258 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -73,6 +73,8 @@
 +	}
 +	return raw;
 +}
++
++static void gpu_power_up(vm_offset_t gpu);
 +
 +static void
 +js_test(vm_offset_t gpu, const char *name, int js, uint64_t head, uint32_t cores)
@@ -202,6 +204,10 @@
 +	tgt[0] = 0x11111111;
 +	dcache_civac(mem, RENDER_PAGES * PAGE_SIZE);
 +
++	/* Reset the job slots and the fault state: a job slot that walked an old
++	 * chain ends at address 0 and stays stopped. */
++	gpu_power_up(gpu);
++
 +	as_wait(gpu);
 +	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_FLUSH_MEM);
 +	as_wait(gpu);
@@ -262,8 +268,12 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -280,6 +528,9 @@
- 	if (on >= 3) {
+@@ -277,9 +531,12 @@
+ 	if (on >= 2) {
+ 		gpu_power_up(gpu);
+ 	}
+-	if (on >= 3) {
++	if (on >= 3 && on < 5) {
  		gpu_first_job(gpu);
  	}
 +	if (on >= 5) {
