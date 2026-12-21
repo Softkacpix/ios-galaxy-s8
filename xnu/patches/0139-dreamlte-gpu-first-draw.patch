@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 13:53:45.705346691 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 15:03:58.524891644 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,273 @@
+@@ -206,6 +208,303 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -40,6 +40,13 @@
 +#define D_FSBLOB        0x640
 +#define D_VERTS         0x700
 +#define D_POSBUF        0x740
++#define D_TLS           0x780
++#define D_VARY          0x790
++#define D_VARYBUF       0x7a0
++#define D_SAMPLE        0x7c0
++#define D_UNIFBUF       0x7d0
++#define D_TEX           0x7e0
++#define D_SAMP          0x7f0
 +
 +static void
 +put32(uint32_t *d, unsigned off, uint32_t v)
@@ -172,7 +179,7 @@
 +	put64(d, D_TILERCTX + 0x18, DESC_VA + D_HEAP);
 +
 +	/* Framebuffer parameters: 64x64, RGBA8, never-clear frame shaders. */
-+	put64(d, D_FB + 0x10, DESC_VA + 0x7c0);         /* sample locations */
++	put64(d, D_FB + 0x10, DESC_VA + D_SAMPLE);      /* sample locations */
 +	put32(d, D_FB + 0x20, 63u | (63u << 16));       /* width and height - 1 */
 +	put32(d, D_FB + 0x28, 63u | (63u << 16));       /* bound max */
 +	put32(d, D_FB + 0x2c, (2u << 6) | (8u << 9) | (1u << 24));
@@ -199,6 +206,16 @@
 +	put64(d, D_VSJOB + 0x80, DESC_VA + D_ATTRBUF);
 +	put64(d, D_VSJOB + 0x88, DESC_VA + D_ATTR);
 +	put64(d, D_VSJOB + 0xa0, DESC_VA + D_VIEWPORT);
++	/* No shader here uses uniforms, textures, samplers or varyings, but the
++	 * Draw fields must still point at valid descriptors. A null pointer makes
++	 * the job fault at address 0. */
++	put64(d, D_VSJOB + 0x58, DESC_VA + D_UNIFBUF);  /* uniform buffers */
++	put64(d, D_VSJOB + 0x60, DESC_VA + D_TEX);
++	put64(d, D_VSJOB + 0x68, DESC_VA + D_SAMP);
++	put64(d, D_VSJOB + 0x70, DESC_VA + D_UNIFBUF);  /* push uniforms */
++	put64(d, D_VSJOB + 0x90, DESC_VA + D_VARYBUF);  /* varying buffers */
++	put64(d, D_VSJOB + 0x98, DESC_VA + D_VARY);
++	put64(d, D_VSJOB + 0xb0, DESC_VA + D_TLS);      /* thread storage */
 +
 +	/* Tiler job: type 7, one triangle, depends on job 1 and ends the chain. */
 +	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (2u << 16));
@@ -211,13 +228,26 @@
 +	put64(d, D_TJOB + 0x48, DESC_VA + D_TILERCTX);
 +	put32(d, D_TJOB + 0x80, 1u | (1u << 1) | (1u << 16) | (1u << 24));
 +	put64(d, D_TJOB + 0x90, DESC_VA + D_POSBUF);
++	put64(d, D_TJOB + 0x98, DESC_VA + D_UNIFBUF);   /* uniform buffers */
++	put64(d, D_TJOB + 0xa0, DESC_VA + D_TEX);
++	put64(d, D_TJOB + 0xa8, DESC_VA + D_SAMP);
++	put64(d, D_TJOB + 0xb0, DESC_VA + D_UNIFBUF);   /* push uniforms */
 +	put64(d, D_TJOB + 0xb8, DESC_VA + D_FS_RSD);    /* fragment state */
++	put64(d, D_TJOB + 0xc0, DESC_VA + D_ATTRBUF);
++	put64(d, D_TJOB + 0xc8, DESC_VA + D_ATTR);
++	put64(d, D_TJOB + 0xd0, DESC_VA + D_VARYBUF);   /* varying buffers */
++	put64(d, D_TJOB + 0xd8, DESC_VA + D_VARY);
 +	put64(d, D_TJOB + 0xe0, DESC_VA + D_VIEWPORT);
++	put64(d, D_TJOB + 0xf0, DESC_VA + D_TLS);       /* thread storage */
 +
 +	/* Fragment job: type 9, tiles 0..3 in both directions. */
 +	put32(d, D_FJOB + 0x10, 1u | (9u << 1) | (1u << 16));
 +	put32(d, D_FJOB + 0x20, 3u | (3u << 16));
 +	put64(d, D_FJOB + 0x28, DESC_VA + D_FB);
++
++	/* Thread storage: no TLS and no workgroup memory, so the WLS instance
++	 * count is MALI_LOCAL_STORAGE_NO_WORKGROUP_MEM (log2 of 0x80000000). */
++	put32(d, D_TLS + 0x04, 31);
 +
 +	/* Vertices: -1,-1  3,-1  -1,3 covers the whole clip space. */
 +	float *vp = (float *)((char *)d + D_VERTS);
@@ -283,7 +313,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +546,12 @@
+@@ -277,9 +576,12 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
