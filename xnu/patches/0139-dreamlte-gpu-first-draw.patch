@@ -1,5 +1,5 @@
---- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 19:20:06.693669971 +0100
+--- a/bsd/dev/s8_gpu.c
++++ b/bsd/dev/s8_gpu.c
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,328 @@
+@@ -206,6 +208,337 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -148,12 +148,13 @@
 +	memcpy((char *)d + D_FSBLOB, s8gpu_fs_shader_bin, s8gpu_fs_shader_bin_len);
 +
 +	/* Renderer states. The counts and the preload word come from the
-+	 * compiler's shader info for these two blobs: the vertex shader reads no
-+	 * attribute descriptors and writes one varying, and it needs the position
-+	 * address and the vertex and instance ids preloaded. The fragment shader
-+	 * needs the coverage preload and lets tiles be killed early. */
++	 * compiler's shader info for these two blobs: the vertex shader reads one
++	 * attribute (a vec2 at location 0) and writes gl_Position as one varying,
++	 * and it needs the position address and the vertex and instance ids
++	 * preloaded. The fragment shader needs the coverage preload and lets tiles
++	 * be killed early. */
 +	put64(d, D_VS_RSD + 0x00, DESC_VA + D_VSBLOB);
-+	put32(d, D_VS_RSD + 0x0c, 1u << 16);            /* varying count 1 */
++	put32(d, D_VS_RSD + 0x0c, 1u | (1u << 16));     /* attribute 1, varying 1 */
 +	put32(d, D_VS_RSD + 0x30, 0x6c00);              /* vertex preload */
 +	put64(d, D_FS_RSD + 0x00, DESC_VA + D_FSBLOB);
 +	put32(d, D_FS_RSD + 0x10, 0x100200);            /* fixed depth, killable */
@@ -165,8 +166,10 @@
 +	put32(d, D_VIEWPORT + 0x14, 0x3f800000);        /* maximum z 1.0f */
 +	put32(d, D_VIEWPORT + 0x1c, 63u | (63u << 16));
 +
-+	/* Attribute 0: RG32F from buffer 0 at offset 0. */
-+	put32(d, D_ATTR + 0x00, (1u << 9) | (0xaf5c8u << 10));
++	/* Attribute 0: RG32F from buffer 0 at offset 0. The format word is the
++	 * vendor format with its swizzle: RG32F (175) with R, G, 0, 1 (0xb08), as
++	 * Mesa builds it for PIPE_FORMAT_R32G32_FLOAT. */
++	put32(d, D_ATTR + 0x00, (1u << 9) | (0xafb08u << 10));
 +
 +	/* Attribute buffer 0: 3 vertices of 8 bytes, no divisor. The fields are
 +	 * Type/Pointer in word 0, Divisor in word 1 bits 24-31 (padded, so 1
@@ -177,14 +180,20 @@
 +	put32(d, D_ATTRBUF + 0x0c, 24);                  /* size in bytes */
 +
 +	/* Position varying. The vertex shader writes gl_Position as a varying, so
-+	 * the varying list and its buffer must be valid: RGBA32F at the position
-+	 * storage, 16 bytes for each of the 3 vertices. Draw.Position points at
-+	 * that storage too. */
++	 * the varying list and its buffer must be valid: 16 bytes for each of the
++	 * 3 vertices. Draw.Position points at that storage too.
++	 *
++	 * The format is the one the GPU uses for vertex writes: MALI_SNAP_4 (94),
++	 * which is RGBA32F rounded to 2^-8, with the R, G, B, A swizzle (0x688).
++	 * Mesa calls this pan_special_format(PAN_VARY_POSITION). A plain RGBA32F
++	 * here makes the job stop with DATA_INVALID_FAULT.
++	 *
++	 * Offset enable is off: the whole varying is at the start of the buffer. */
 +	put32(d, D_VARYBUF + 0x00, 1u | (uint32_t)(DESC_VA + D_POSBUF));
 +	put32(d, D_VARYBUF + 0x04, 0);                   /* divisor */
 +	put32(d, D_VARYBUF + 0x08, 16);                  /* stride */
 +	put32(d, D_VARYBUF + 0x0c, 48);                  /* size in bytes */
-+	put32(d, D_VARY + 0x00, (1u << 9) | (0xbf5c8u << 10)); /* RGBA32F, buffer 0 */
++	put32(d, D_VARY + 0x00, 0x5e688u << 10);         /* SNAP_4 RGBA, buffer 0 */
 +
 +	/* Tiler heap: empty, bottom at base, top at the end. */
 +	put32(d, D_HEAP + 0x04, HEAP_PAGES * PAGE_SIZE);
@@ -338,7 +347,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +601,12 @@
+@@ -277,9 +610,12 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
@@ -352,8 +361,8 @@
  }
  
  #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
---- /dev/null
-+++ b/bsd/dev/s8_gpu_shaders.h
+--- /dev/null	2026-12-20 14:35:25.642527337 +0100
++++ b/bsd/dev/s8_gpu_shaders.h	2026-12-21 21:45:45.225662794 +0100
 @@ -0,0 +1,46 @@
 +/* SPDX-License-Identifier: GPL-2.0-only
 + *
