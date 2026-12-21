@@ -24,8 +24,10 @@ REPO=${REPO:-Softkacpix/ios-galaxy-s8}
 if [ $# -gt 0 ]; then LABELS=("$@"); else LABELS=(macos-15 macos-15-intel); fi
 
 say() { printf '%s\n' "$*" >&2; }
-# -R: gh needs the repo name when the run is not started from a git checkout
-ghr() { gh -R "$REPO" "$@"; }
+# GH_REPO: gh needs the repo when it runs outside a git checkout, and `gh api`
+# has no -R flag, so set the repo once for every gh call here.
+export GH_REPO="$REPO"
+ghr() { gh "$@"; }
 
 dispatch() {
   local label=$1
