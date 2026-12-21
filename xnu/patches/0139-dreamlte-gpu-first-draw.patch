@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.205161660 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 01:09:48.815403086 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,216 @@
+@@ -206,6 +208,218 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -133,6 +133,7 @@
 +	put64(d, D_TILERCTX + 0x18, DESC_VA + D_HEAP);
 +
 +	/* Framebuffer parameters: 64x64, RGBA8, never-clear frame shaders. */
++	put64(d, D_FB + 0x10, DESC_VA + 0x7c0);         /* sample locations */
 +	put32(d, D_FB + 0x20, 63u | (63u << 16));       /* width and height - 1 */
 +	put32(d, D_FB + 0x28, 63u | (63u << 16));       /* bound max */
 +	put32(d, D_FB + 0x2c, (2u << 6) | (8u << 9) | (1u << 24));
@@ -158,8 +159,9 @@
 +	put64(d, D_VSJOB + 0x88, DESC_VA + D_ATTR);
 +	put64(d, D_VSJOB + 0xa0, DESC_VA + D_VIEWPORT);
 +
-+	/* Tiler job: type 7, one triangle, ends the chain. */
-+	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (1u << 16));
++	/* Tiler job: type 7, one triangle, depends on job 1 and ends the chain. */
++	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (2u << 16));
++	put32(d, D_TJOB + 0x14, 1);
 +	put32(d, D_TJOB + 0x20, 2);
 +	put32(d, D_TJOB + 0x24, 2u << 28);
 +	put32(d, D_TJOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
@@ -226,7 +228,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -280,6 +492,9 @@
+@@ -280,6 +494,9 @@
  	if (on >= 3) {
  		gpu_first_job(gpu);
  	}
