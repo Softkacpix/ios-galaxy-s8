@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,337 @@
+@@ -206,6 +208,305 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -33,16 +33,13 @@
 +#define D_TILERCTX      0x240
 +#define D_FB            0x300
 +#define D_RT            0x340
-+#define D_VSJOB         0x380
-+#define D_TJOB          0x440
-+#define D_FJOB          0x540
++#define D_IVJOB         0x380
++#define D_FJOB          0x500
 +#define D_VSBLOB        0x580
 +#define D_FSBLOB        0x640
 +#define D_VERTS         0x700
 +#define D_POSBUF        0x740
 +#define D_TLS           0x780
-+#define D_VARY          0x790
-+#define D_VARYBUF       0x7a0
 +#define D_SAMPLE        0x7c0
 +#define D_UNIFBUF       0x7d0
 +#define D_TEX           0x7e0
@@ -154,7 +151,7 @@
 +	 * preloaded. The fragment shader needs the coverage preload and lets tiles
 +	 * be killed early. */
 +	put64(d, D_VS_RSD + 0x00, DESC_VA + D_VSBLOB);
-+	put32(d, D_VS_RSD + 0x0c, 1u | (1u << 16));     /* attribute 1, varying 1 */
++	put32(d, D_VS_RSD + 0x0c, 1u);                  /* attribute count 1 */
 +	put32(d, D_VS_RSD + 0x30, 0x6c00);              /* vertex preload */
 +	put64(d, D_FS_RSD + 0x00, DESC_VA + D_FSBLOB);
 +	put32(d, D_FS_RSD + 0x10, 0x100200);            /* fixed depth, killable */
@@ -179,21 +176,9 @@
 +	put32(d, D_ATTRBUF + 0x08, 8);                   /* stride */
 +	put32(d, D_ATTRBUF + 0x0c, 24);                  /* size in bytes */
 +
-+	/* Position varying. The vertex shader writes gl_Position as a varying, so
-+	 * the varying list and its buffer must be valid: 16 bytes for each of the
-+	 * 3 vertices. Draw.Position points at that storage too.
-+	 *
-+	 * The format is the one the GPU uses for vertex writes: MALI_SNAP_4 (94),
-+	 * which is RGBA32F rounded to 2^-8, with the R, G, B, A swizzle (0x688).
-+	 * Mesa calls this pan_special_format(PAN_VARY_POSITION). A plain RGBA32F
-+	 * here makes the job stop with DATA_INVALID_FAULT.
-+	 *
-+	 * Offset enable is off: the whole varying is at the start of the buffer. */
-+	put32(d, D_VARYBUF + 0x00, 1u | (uint32_t)(DESC_VA + D_POSBUF));
-+	put32(d, D_VARYBUF + 0x04, 0);                   /* divisor */
-+	put32(d, D_VARYBUF + 0x08, 16);                  /* stride */
-+	put32(d, D_VARYBUF + 0x0c, 48);                  /* size in bytes */
-+	put32(d, D_VARY + 0x00, 0x5e688u << 10);         /* SNAP_4 RGBA, buffer 0 */
++	/* The vertex shader writes gl_Position through the preloaded position
++	 * address (registers 58 and 59), not through a varying descriptor, so
++	 * there is no varying list to fill in. */
 +
 +	/* Tiler heap: empty, bottom at base, top at the end. */
 +	put32(d, D_HEAP + 0x04, HEAP_PAGES * PAGE_SIZE);
@@ -220,53 +205,51 @@
 +	put64(d, D_RT + 0x20, TARGET_VA_R);
 +	put32(d, D_RT + 0x28, 64 * 4);
 +
-+	/* Vertex job: compute-job layout, type 5, next job is the tiler job. */
-+	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (1u << 16));
-+	put64(d, D_VSJOB + 0x18, DESC_VA + D_TJOB);
-+	put32(d, D_VSJOB + 0x20, 2);                    /* 3 vertices */
-+	/* Same invocation word as Mesa's jm_launch_draw for one instance:
-+	 * workgroups_z_shift 32, thread group split 2. */
-+	put32(d, D_VSJOB + 0x24, (32u << 22) | (2u << 28));
-+	put32(d, D_VSJOB + 0x28, 5u << 26);             /* job task split */
-+	put32(d, D_VSJOB + 0x40, 1u | (1u << 1));              /* no instancing */
-+	put64(d, D_VSJOB + 0x50, DESC_VA + D_POSBUF);   /* position buffer */
-+	put64(d, D_VSJOB + 0x78, DESC_VA + D_VS_RSD);   /* vertex state */
-+	put64(d, D_VSJOB + 0x80, DESC_VA + D_ATTRBUF);
-+	put64(d, D_VSJOB + 0x88, DESC_VA + D_ATTR);
-+	put64(d, D_VSJOB + 0xa0, DESC_VA + D_VIEWPORT);
-+	/* No shader here uses uniforms, textures, samplers or varyings, but the
-+	 * Draw fields must still point at valid descriptors. A null pointer makes
-+	 * the job fault at address 0. */
-+	put64(d, D_VSJOB + 0x58, DESC_VA + D_UNIFBUF);  /* uniform buffers */
-+	put64(d, D_VSJOB + 0x60, DESC_VA + D_TEX);
-+	put64(d, D_VSJOB + 0x68, DESC_VA + D_SAMP);
-+	put64(d, D_VSJOB + 0x70, DESC_VA + D_UNIFBUF);  /* push uniforms */
-+	put64(d, D_VSJOB + 0x90, DESC_VA + D_VARYBUF);  /* varying buffers */
-+	put64(d, D_VSJOB + 0x98, DESC_VA + D_VARY);
-+	put64(d, D_VSJOB + 0xb0, DESC_VA + D_TLS);      /* thread storage */
++	/* Indexed vertex job (type 6): vertex and tiler stages in one job, the way
++	 * Mesa runs a draw on Bifrost when the vertex shader is an IDVS position
++	 * shader (it is, by default: bi_should_idvs() is true for every vertex
++	 * shader on this GPU). That shader writes gl_Position through the
++	 * position address the hardware preloads into registers 58 and 59, and the
++	 * hardware only fills those for this job type. A plain vertex job (type
++	 * 5) stops at once with DATA_INVALID_FAULT (JS status 0x58).
++	 *
++	 * Layout from Mesa's v6.xml: header 0x00, invocation 0x20, primitive
++	 * 0x28, primitive size 0x40, tiler 0x48, fragment draw 0x80, vertex draw
++	 * 0x100. Each draw is 128 bytes: flags 0x00, position 0x10, uniform
++	 * buffers 0x18, textures 0x20, samplers 0x28, push uniforms 0x30, state
++	 * 0x38, attribute buffers 0x40, attributes 0x48, varying buffers 0x50,
++	 * varyings 0x58, viewport 0x60, thread storage 0x70. */
++	put32(d, D_IVJOB + 0x10, 1u | (6u << 1) | (1u << 16)); /* type 6, index 1 */
++	put64(d, D_IVJOB + 0x18, DESC_VA + D_FJOB);     /* next job: fragment */
++	put32(d, D_IVJOB + 0x20, 2);                    /* 3 vertices */
++	put32(d, D_IVJOB + 0x24, (32u << 22) | (2u << 28)); /* z shift 32, split 2 */
++	put32(d, D_IVJOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
++	put32(d, D_IVJOB + 0x34, 2);                    /* index count - 1: 1 triangle */
++	put32(d, D_IVJOB + 0x40, 0x3f800000);           /* primitive size 1.0f */
++	put64(d, D_IVJOB + 0x48, DESC_VA + D_TILERCTX);
 +
-+	/* Tiler job: type 7, one triangle, depends on job 1 and ends the chain. */
-+	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (2u << 16));
-+	put32(d, D_TJOB + 0x14, 1);
-+	put32(d, D_TJOB + 0x20, 2);
-+	put32(d, D_TJOB + 0x24, (32u << 22) | (2u << 28));
-+	put32(d, D_TJOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
-+	put32(d, D_TJOB + 0x34, 2);                     /* index count - 1 */
-+	put32(d, D_TJOB + 0x40, 0x3f800000);            /* primitive size 1.0f */
-+	put64(d, D_TJOB + 0x48, DESC_VA + D_TILERCTX);
-+	put32(d, D_TJOB + 0x80, 1u | (1u << 1));              /* no instancing */
-+	put64(d, D_TJOB + 0x90, DESC_VA + D_POSBUF);
-+	put64(d, D_TJOB + 0x98, DESC_VA + D_UNIFBUF);   /* uniform buffers */
-+	put64(d, D_TJOB + 0xa0, DESC_VA + D_TEX);
-+	put64(d, D_TJOB + 0xa8, DESC_VA + D_SAMP);
-+	put64(d, D_TJOB + 0xb0, DESC_VA + D_UNIFBUF);   /* push uniforms */
-+	put64(d, D_TJOB + 0xb8, DESC_VA + D_FS_RSD);    /* fragment state */
-+	put64(d, D_TJOB + 0xc0, DESC_VA + D_VARYBUF);   /* varying buffers */
-+	put64(d, D_TJOB + 0xc8, DESC_VA + D_VARY);      /* varyings */
-+	put64(d, D_TJOB + 0xd0, DESC_VA + D_VARYBUF);   /* varying buffers */
-+	put64(d, D_TJOB + 0xd8, DESC_VA + D_VARY);
-+	put64(d, D_TJOB + 0xe0, DESC_VA + D_VIEWPORT);
-+	put64(d, D_TJOB + 0xf0, DESC_VA + D_TLS);       /* thread storage */
++	/* Fragment draw: fragment state, viewport, position buffer, thread
++	 * storage. No varyings: this shader writes only gl_Position. */
++	put32(d, D_IVJOB + 0x80, 1u | (1u << 1));       /* no instancing */
++	put64(d, D_IVJOB + 0x90, DESC_VA + D_POSBUF);   /* position buffer */
++	put64(d, D_IVJOB + 0x98, DESC_VA + D_UNIFBUF);  /* uniform buffers */
++	put64(d, D_IVJOB + 0xa0, DESC_VA + D_TEX);
++	put64(d, D_IVJOB + 0xa8, DESC_VA + D_SAMP);
++	put64(d, D_IVJOB + 0xb0, DESC_VA + D_UNIFBUF);  /* push uniforms */
++	put64(d, D_IVJOB + 0xb8, DESC_VA + D_FS_RSD);   /* fragment state */
++	put64(d, D_IVJOB + 0xe0, DESC_VA + D_VIEWPORT);
++	put64(d, D_IVJOB + 0xf0, DESC_VA + D_TLS);      /* thread storage */
++
++	/* Vertex draw: vertex state, attribute buffers and descriptors. */
++	put32(d, D_IVJOB + 0x100, 1u | (1u << 1));      /* no instancing */
++	put64(d, D_IVJOB + 0x118, DESC_VA + D_UNIFBUF); /* uniform buffers */
++	put64(d, D_IVJOB + 0x120, DESC_VA + D_TEX);
++	put64(d, D_IVJOB + 0x128, DESC_VA + D_SAMP);
++	put64(d, D_IVJOB + 0x130, DESC_VA + D_UNIFBUF); /* push uniforms */
++	put64(d, D_IVJOB + 0x138, DESC_VA + D_VS_RSD);  /* vertex state */
++	put64(d, D_IVJOB + 0x140, DESC_VA + D_ATTRBUF);
++	put64(d, D_IVJOB + 0x148, DESC_VA + D_ATTR);
++	put64(d, D_IVJOB + 0x170, DESC_VA + D_TLS);     /* thread storage */
 +
 +	/* Fragment job: type 9, tiles 0..3 in both directions. The payload has
 +	 * the minimum bound in word 0 and the maximum bound in word 1, each as
@@ -302,39 +285,24 @@
 +	    rd(gpu, GPU_SHADER_PRESENT_LO), rd(gpu, GPU_TILER_PRESENT_LO));
 +
 +	/* Run each job alone first: that tells which one stalls. */
-+	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (1u << 16));
-+	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (2u << 16));
-+	put32(d, D_TJOB + 0x14, 0);
-+	put64(d, D_VSJOB + 0x18, 0);
-+	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex alone", 1, DESC_VA + D_VSJOB, cores, pa);
-+	js_test(gpu, "tiler alone", 1, DESC_VA + D_TJOB, cores, pa);
-+	/* The same vertex job without the 64-bit header flag, as a control. */
-+	put32(d, D_VSJOB + 0x10, (5u << 1) | (5u << 16));
-+	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex is64b=0", 1, DESC_VA + D_VSJOB, cores, pa);
-+	/* A compute job with the same vertex shader, to see whether type 5 is the
-+	 * problem. */
-+	put32(d, D_VSJOB + 0x10, 1u | (4u << 1) | (6u << 16));
-+	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex as compute", 1, DESC_VA + D_VSJOB, cores, pa);
-+	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (7u << 16));
-+	dcache_civac((vm_offset_t)d, 64);
-+	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (3u << 16));
-+	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (4u << 16));
-+	put32(d, D_TJOB + 0x14, 3);
-+	put64(d, D_VSJOB + 0x18, DESC_VA + D_TJOB);
-+	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex+tiler", 1, DESC_VA + D_VSJOB, cores, pa);
-+	LOG("render: vjob exception %#x tjob exception %#x, heap head %#x %#x",
-+	    d[(D_VSJOB) / 4], d[(D_TJOB) / 4],
++	put64(d, D_IVJOB + 0x18, 0);                    /* no next job */
++	put32(d, D_FJOB + 0x14, 0);                     /* no dependency */
++	dcache_civac(mem, RENDER_PAGES * PAGE_SIZE);
++	js_test(gpu, "indexed vertex alone", 1, DESC_VA + D_IVJOB, cores, pa);
++	js_test(gpu, "fragment alone", 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO), pa);
++
++	/* Then the full chain: indexed vertex job, then its fragment job. */
++	put64(d, D_IVJOB + 0x18, DESC_VA + D_FJOB);
++	put32(d, D_FJOB + 0x14, 1);                     /* depends on job 1 */
++	dcache_civac(mem, RENDER_PAGES * PAGE_SIZE);
++	js_test(gpu, "indexed vertex + fragment", 1, DESC_VA + D_IVJOB, cores, pa);
++	LOG("render: ivjob exception %#x fjob exception %#x, heap head %#x %#x",
++	    d[(D_IVJOB) / 4], d[(D_FJOB) / 4],
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE + 4));
-+	LOG("render: vjob task %#x fault ptr %#x%08x, fjob task %#x fault ptr %#x%08x",
-+	    d[(D_VSJOB) / 4 + 1], d[(D_VSJOB) / 4 + 3], d[(D_VSJOB) / 4 + 2],
++	LOG("render: ivjob task %#x fault ptr %#x%08x, fjob task %#x fault ptr %#x%08x",
++	    d[(D_IVJOB) / 4 + 1], d[(D_IVJOB) / 4 + 3], d[(D_IVJOB) / 4 + 2],
 +	    d[(D_FJOB) / 4 + 1], d[(D_FJOB) / 4 + 3], d[(D_FJOB) / 4 + 2]);
-+
-+	js_test(gpu, "fragment", 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO), pa);
 +	dcache_civac((vm_offset_t)tgt, 64);
 +	LOG("render: fjob exception %#x", d[(D_FJOB) / 4]);
 +	LOG("render: target words %#x %#x %#x %#x (was 11111111), tiler heap words %#x %#x",
@@ -347,7 +315,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +610,12 @@
+@@ -277,9 +578,12 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
