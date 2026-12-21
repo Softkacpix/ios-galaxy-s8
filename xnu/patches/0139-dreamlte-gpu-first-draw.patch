@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 01:26:13.968159931 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 01:55:02.714655599 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,229 @@
+@@ -206,6 +208,246 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -72,6 +72,19 @@
 +		delay(10);
 +	}
 +	return raw;
++}
++
++static void
++js_test(vm_offset_t gpu, const char *name, int js, uint64_t head, uint32_t cores)
++{
++	wr(gpu, MMU_AS0 + AS_FAULTSTATUS, 0xff);
++	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
++	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++	uint32_t raw = js_run(gpu, js, head, cores);
++	LOG("render: %s irq raw %#x JS%d status %#x head %#x fault %#x at %#x%08x", name, raw,
++	    js, rd(gpu, JS(js, JS_STATUS)), rd(gpu, JS(js, JS_HEAD_LO)),
++	    rd(gpu, MMU_AS0 + AS_FAULTSTATUS), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI),
++	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO));
 +}
 +
 +static void
@@ -210,25 +223,29 @@
 +	uint32_t cores = rd(gpu, GPU_SHADER_PRESENT_LO) | rd(gpu, GPU_TILER_PRESENT_LO);
 +	LOG("render: slot 1 affinity %#x (shaders %#x, tiler %#x)", cores,
 +	    rd(gpu, GPU_SHADER_PRESENT_LO), rd(gpu, GPU_TILER_PRESENT_LO));
-+	uint32_t raw1 = js_run(gpu, 1, DESC_VA + D_VSJOB, cores);
-+	LOG("render: vertex+tiler irq raw %#x, JS1 status %#x head %#x, AS0 fault %#x at %#x%08x, "
-+	    "vjob exception %#x tjob exception %#x", raw1, rd(gpu, JS(1, JS_STATUS)),
-+	    rd(gpu, JS(1, JS_HEAD_LO)), rd(gpu, MMU_AS0 + AS_FAULTSTATUS),
-+	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO),
-+	    d[(D_VSJOB) / 4], d[(D_TJOB) / 4]);
 +
-+	/* Clear the fault state so the fragment job's own errors are visible. */
-+	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
-+	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
-+	LOG("render: before fragment job AS0 fault %#x, heap head %#x %#x",
-+	    rd(gpu, MMU_AS0 + AS_FAULTSTATUS), *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
++	/* Run each job alone first: that tells which one stalls. */
++	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (1u << 16));
++	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (2u << 16));
++	put32(d, D_TJOB + 0x14, 0);
++	put64(d, D_VSJOB + 0x18, 0);
++	dcache_civac((vm_offset_t)d, 64);
++	js_test(gpu, "vertex alone", 1, DESC_VA + D_VSJOB, cores);
++	js_test(gpu, "tiler alone", 1, DESC_VA + D_TJOB, cores);
++	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (3u << 16));
++	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (4u << 16));
++	put32(d, D_TJOB + 0x14, 3);
++	put64(d, D_VSJOB + 0x18, DESC_VA + D_TJOB);
++	dcache_civac((vm_offset_t)d, 64);
++	js_test(gpu, "vertex+tiler", 1, DESC_VA + D_VSJOB, cores);
++	LOG("render: vjob exception %#x tjob exception %#x, heap head %#x %#x",
++	    d[(D_VSJOB) / 4], d[(D_TJOB) / 4],
++	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE + 4));
-+	uint32_t raw0 = js_run(gpu, 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO));
++
++	js_test(gpu, "fragment", 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO));
 +	dcache_civac((vm_offset_t)tgt, 64);
-+	LOG("render: fragment irq raw %#x, JS0 status %#x head %#x, AS0 fault %#x at %#x%08x, "
-+	    "fjob exception %#x", raw0, rd(gpu, JS(0, JS_STATUS)), rd(gpu, JS(0, JS_HEAD_LO)),
-+	    rd(gpu, MMU_AS0 + AS_FAULTSTATUS), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI),
-+	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO), d[(D_FJOB) / 4]);
++	LOG("render: fjob exception %#x", d[(D_FJOB) / 4]);
 +	LOG("render: target words %#x %#x %#x %#x (was 11111111), tiler heap words %#x %#x",
 +	    tgt[0], tgt[1], tgt[2], tgt[64 * 63], *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE + 4));
@@ -239,7 +256,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -280,6 +505,9 @@
+@@ -280,6 +522,9 @@
  	if (on >= 3) {
  		gpu_first_job(gpu);
  	}
