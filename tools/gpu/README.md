@@ -96,3 +96,28 @@ One job chain that runs this shader, built by hand from `v6-genxml.xml`:
 When that chain writes the panel memory, the GPU draws the screen. The same
 `Draw` with a texture descriptor is the layer copy that would replace the CPU
 `memcpy` in `SweetFramebuffer.cpp`.
+
+## Results from the phone (patch 0139, boot arg s8gpu=5)
+
+The job chain is written in `xnu-gpu/bsd/dev/s8_gpu.c` (`gpu_render_test`) and
+the shaders are in `bsd/dev/s8_gpu_shaders.h`. Measured on the phone:
+
+    render: AS0 status 0, descriptors 0x1004000, target 0x1005000, heap 0x1009000
+    render: vertex alone irq raw 0 JS1 status 0x8 head 0x1004380 fault 0x9002c2 at 000000000
+    render: fragment irq raw 0x10000 JS0 status 0x58 head 0x1004540 fault 0x9002c2 at 000000000
+    render: fjob exception 0x10258
+    render: target words 0x11111111 0 0 0 (was 11111111)
+
+So the first vertex job does not dispatch: the job slot head stays at the job,
+JS status is 0x8, no interrupt arrives, and the address space reports a fault
+at address 0. The old write-value job in the same slot still works, so the bus
+and the page tables are fine. Facts to keep:
+
+- `exception_status == 0x1` in a job header means "complete" (see
+  `decode_jm.c: pandecode_abort_on_fault`). 0 or 0x10258 means it did not run
+  or it stopped with an error.
+- A slot that faults stays stopped. Every later test in the same boot reports
+  the first fault and the first head, so each test must reset the GPU
+  (`gpu_power_up`) and reinstall the address space first.
+- Slot 1 affinity `0x17771777` already contains the tiler bit, so affinity is
+  not the reason the tiler job does not start.
