@@ -10,7 +10,8 @@
 # Usage: tools/ci-build.sh [label ...]
 #   default labels: macos-15 macos-15-intel
 # Env: REF (branch, default gpu-bringup), OUT (download dir, default ./out-ci),
-#      ROUNDS (passes over the label list, default 3), POLL (seconds, default 20)
+#      ROUNDS (passes over the label list, default 3), POLL (seconds, default 20),
+#      RUN (run id to wait for instead of dispatching a new run)
 set -u
 
 REF=${REF:-gpu-bringup}
@@ -54,6 +55,25 @@ wait_run() {
   done
 }
 
+download() {
+  rm -rf "$OUT" && mkdir -p "$OUT"
+  ghr run download "$1" -n xnu-kernel -D "$OUT" && say "kernel in $OUT"
+}
+
+# Attach to an existing run (RUN=123): the runner may still pick it up or a
+# previous wait may have been cut short.
+if [ -n "${RUN:-}" ]; then
+  say "waiting for run $RUN"
+  result=$(wait_run "$RUN")
+  case "$result" in
+    success) say "build OK, run $RUN"; download "$RUN"; exit $? ;;
+    no-runner) say "run $RUN: no runner was ever assigned (hosted macOS capacity)"; exit 1 ;;
+    failed) say "run $RUN: build failed after steps ran, last log lines:";
+            ghr run view "$RUN" --log-failed 2>/dev/null | tail -40 >&2; exit 1 ;;
+  esac
+  exit 1
+fi
+
 rc=1
 for round in $(seq 1 "$ROUNDS"); do
   for label in "${LABELS[@]}"; do
@@ -64,9 +84,7 @@ for round in $(seq 1 "$ROUNDS"); do
     case "$result" in
       success)
         say "build OK, run $id"
-        rm -rf "$OUT" && mkdir -p "$OUT"
-        ghr run download "$id" -n xnu-kernel -D "$OUT" && rc=0
-        say "kernel in $OUT"
+        download "$id" && rc=0
         exit $rc
         ;;
       no-runner)
