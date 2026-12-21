@@ -219,7 +219,7 @@
 +	 * buffers 0x18, textures 0x20, samplers 0x28, push uniforms 0x30, state
 +	 * 0x38, attribute buffers 0x40, attributes 0x48, varying buffers 0x50,
 +	 * varyings 0x58, viewport 0x60, thread storage 0x70. */
-+	put32(d, D_IVJOB + 0x10, 1u | (6u << 1) | (1u << 16)); /* type 6, index 1 */
++	put32(d, D_IVJOB + 0x10, 1u | (10u << 1) | (1u << 16)); /* indexed vertex */
 +	put64(d, D_IVJOB + 0x18, DESC_VA + D_FJOB);     /* next job: fragment */
 +	put32(d, D_IVJOB + 0x20, 2);                    /* 3 vertices */
 +	put32(d, D_IVJOB + 0x24, (32u << 22) | (2u << 28)); /* z shift 32, split 2 */
