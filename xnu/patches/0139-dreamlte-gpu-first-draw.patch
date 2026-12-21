@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 02:22:28.177826529 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 13:53:45.705346691 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,258 @@
+@@ -206,6 +208,273 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -76,12 +76,36 @@
 +
 +static void gpu_power_up(vm_offset_t gpu);
 +
++/* Point address space 0 at the L0 table that lives at physical address pa. */
 +static void
-+js_test(vm_offset_t gpu, const char *name, int js, uint64_t head, uint32_t cores)
++as_install(vm_offset_t gpu, uint64_t pa)
 +{
++	as_wait(gpu);
++	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_FLUSH_MEM);
++	as_wait(gpu);
++	uint64_t transtab = pa | (1u << 2) | 3u;
++	uint64_t memattr = 0x88ULL | (0x8dULL << 8) | (0x88ULL << 16);
++	wr(gpu, MMU_AS0 + AS_TRANSTAB_LO, (uint32_t)transtab);
++	wr(gpu, MMU_AS0 + AS_TRANSTAB_HI, (uint32_t)(transtab >> 32));
++	wr(gpu, MMU_AS0 + AS_MEMATTR_LO, (uint32_t)memattr);
++	wr(gpu, MMU_AS0 + AS_MEMATTR_HI, (uint32_t)(memattr >> 32));
++	wr(gpu, MMU_AS0 + AS_TRANSCFG_LO, 0);
++	wr(gpu, MMU_AS0 + AS_TRANSCFG_HI, 0);
++	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_UPDATE);
++	as_wait(gpu);
 +	wr(gpu, MMU_AS0 + AS_FAULTSTATUS, 0xff);
 +	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
 +	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++}
++
++/* Every test starts from a clean GPU, because a job slot that faults stays
++ * stopped and is then useless for the tests after it. */
++static void
++js_test(vm_offset_t gpu, const char *name, int js, uint64_t head, uint32_t cores,
++    uint64_t pa)
++{
++	gpu_power_up(gpu);
++	as_install(gpu, pa);
 +	uint32_t raw = js_run(gpu, js, head, cores);
 +	LOG("render: %s irq raw %#x JS%d status %#x head %#x fault %#x at %#x%08x", name, raw,
 +	    js, rd(gpu, JS(js, JS_STATUS)), rd(gpu, JS(js, JS_HEAD_LO)),
@@ -204,25 +228,9 @@
 +	tgt[0] = 0x11111111;
 +	dcache_civac(mem, RENDER_PAGES * PAGE_SIZE);
 +
-+	/* Reset the job slots and the fault state: a job slot that walked an old
-+	 * chain ends at address 0 and stays stopped. */
++	/* Reset the job slots and the fault state. */
 +	gpu_power_up(gpu);
-+
-+	as_wait(gpu);
-+	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_FLUSH_MEM);
-+	as_wait(gpu);
-+	uint64_t transtab = pa | (1u << 2) | 3u;
-+	uint64_t memattr = 0x88ULL | (0x8dULL << 8) | (0x88ULL << 16);
-+	wr(gpu, MMU_AS0 + AS_TRANSTAB_LO, (uint32_t)transtab);
-+	wr(gpu, MMU_AS0 + AS_TRANSTAB_HI, (uint32_t)(transtab >> 32));
-+	wr(gpu, MMU_AS0 + AS_MEMATTR_LO, (uint32_t)memattr);
-+	wr(gpu, MMU_AS0 + AS_MEMATTR_HI, (uint32_t)(memattr >> 32));
-+	wr(gpu, MMU_AS0 + AS_TRANSCFG_LO, 0);
-+	wr(gpu, MMU_AS0 + AS_TRANSCFG_HI, 0);
-+	wr(gpu, MMU_AS0 + AS_COMMAND, AS_COMMAND_UPDATE);
-+	as_wait(gpu);
-+	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
-+	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++	as_install(gpu, pa);
 +	LOG("render: AS0 status %#x, descriptors %#llx, target %#llx, heap %#llx",
 +	    rd(gpu, MMU_AS0 + AS_STATUS), DESC_VA, TARGET_VA_R, HEAP_VA);
 +
@@ -238,24 +246,31 @@
 +	put32(d, D_TJOB + 0x14, 0);
 +	put64(d, D_VSJOB + 0x18, 0);
 +	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex alone", 1, DESC_VA + D_VSJOB, cores);
-+	js_test(gpu, "tiler alone", 1, DESC_VA + D_TJOB, cores);
++	js_test(gpu, "vertex alone", 1, DESC_VA + D_VSJOB, cores, pa);
++	js_test(gpu, "tiler alone", 1, DESC_VA + D_TJOB, cores, pa);
 +	/* The same vertex job without the 64-bit header flag, as a control. */
 +	put32(d, D_VSJOB + 0x10, (5u << 1) | (5u << 16));
 +	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex is64b=0", 1, DESC_VA + D_VSJOB, cores);
++	js_test(gpu, "vertex is64b=0", 1, DESC_VA + D_VSJOB, cores, pa);
++	/* A compute job with the same vertex shader, to see whether type 5 is the
++	 * problem. */
++	put32(d, D_VSJOB + 0x10, 1u | (4u << 1) | (6u << 16));
++	dcache_civac((vm_offset_t)d, 64);
++	js_test(gpu, "vertex as compute", 1, DESC_VA + D_VSJOB, cores, pa);
++	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (7u << 16));
++	dcache_civac((vm_offset_t)d, 64);
 +	put32(d, D_VSJOB + 0x10, 1u | (5u << 1) | (3u << 16));
 +	put32(d, D_TJOB + 0x10, 1u | (7u << 1) | (4u << 16));
 +	put32(d, D_TJOB + 0x14, 3);
 +	put64(d, D_VSJOB + 0x18, DESC_VA + D_TJOB);
 +	dcache_civac((vm_offset_t)d, 64);
-+	js_test(gpu, "vertex+tiler", 1, DESC_VA + D_VSJOB, cores);
++	js_test(gpu, "vertex+tiler", 1, DESC_VA + D_VSJOB, cores, pa);
 +	LOG("render: vjob exception %#x tjob exception %#x, heap head %#x %#x",
 +	    d[(D_VSJOB) / 4], d[(D_TJOB) / 4],
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE),
 +	    *(volatile uint32_t *)(mem + 9 * PAGE_SIZE + 4));
 +
-+	js_test(gpu, "fragment", 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO));
++	js_test(gpu, "fragment", 0, DESC_VA + D_FJOB, rd(gpu, GPU_SHADER_PRESENT_LO), pa);
 +	dcache_civac((vm_offset_t)tgt, 64);
 +	LOG("render: fjob exception %#x", d[(D_FJOB) / 4]);
 +	LOG("render: target words %#x %#x %#x %#x (was 11111111), tiler heap words %#x %#x",
@@ -268,7 +283,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +531,12 @@
+@@ -277,9 +546,12 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
