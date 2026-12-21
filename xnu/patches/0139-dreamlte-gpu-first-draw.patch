@@ -1,5 +1,5 @@
 --- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-21 17:27:08.209254694 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-21 17:36:36.532045403 +0100
 @@ -24,6 +24,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
@@ -9,7 +9,7 @@
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,306 @@
+@@ -206,6 +208,312 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -147,11 +147,17 @@
 +	memcpy((char *)d + D_VSBLOB, s8gpu_vs_shader_bin, s8gpu_vs_shader_bin_len);
 +	memcpy((char *)d + D_FSBLOB, s8gpu_fs_shader_bin, s8gpu_fs_shader_bin_len);
 +
-+	/* Renderer states: shader pointer, no textures or samplers, one vertex
-+	 * attribute on the vertex stage only. */
++	/* Renderer states. The counts and the preload word come from the
++	 * compiler's shader info for these two blobs: the vertex shader reads no
++	 * attribute descriptors and writes one varying, and it needs the position
++	 * address and the vertex and instance ids preloaded. The fragment shader
++	 * needs the coverage preload and lets tiles be killed early. */
 +	put64(d, D_VS_RSD + 0x00, DESC_VA + D_VSBLOB);
-+	put32(d, D_VS_RSD + 0x0c, 1);                   /* attribute count */
++	put32(d, D_VS_RSD + 0x0c, 1u << 16);            /* varying count 1 */
++	put32(d, D_VS_RSD + 0x30, 0x6c00);              /* vertex preload */
 +	put64(d, D_FS_RSD + 0x00, DESC_VA + D_FSBLOB);
++	put32(d, D_FS_RSD + 0x10, 0x100200);            /* fixed depth, killable */
++	put32(d, D_FS_RSD + 0x30, 0x80);                /* coverage preload */
 +
 +	/* Viewport 0..64 with depth 0..1 and a scissor of 0..63. */
 +	put32(d, D_VIEWPORT + 0x08, 0x42800000);        /* 64.0f */
@@ -316,7 +322,7 @@
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +579,12 @@
+@@ -277,9 +585,12 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
