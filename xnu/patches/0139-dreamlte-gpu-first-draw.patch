@@ -1,6 +1,6 @@
 diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 --- a/bsd/dev/s8_gpu.c	2026-12-22 14:05:27.180750215 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-22 14:05:43.254295807 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-22 16:24:38.467884498 +0100
 @@ -12,6 +12,9 @@
   * ARM_MALI_LPAE and panfrost_mmu.c) and runs one WRITE_VALUE job (Mesa
   * genxml v6) that stores 0xCAFEBABE into a page the CPU then reads. The clock comes from ACPM (dvfs_g3d, boot-arg
@@ -20,7 +20,7 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +211,431 @@
+@@ -206,6 +211,462 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -328,8 +328,9 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 + * writes memory through a shader core. There is no fragment job and no
 + * render target, so nothing is drawn and no pixels change.
 + *
-+ * One indexed vertex job (no next job) with only the vertex draw filled:
-+ * its vertex shader reads three vec2 attributes from the source buffer and
++ * One tiler job (type 7) and then one indexed vertex job (type 10) with only
++ * the vertex draw filled. The tiler job runs alone first to show if it starts.
++ * The vertex shader reads three vec2 attributes from the source buffer and
 + * the hardware writes gl_Position into the position buffer. If the position
 + * buffer holds those values after the job, the GPU copied data. That is the
 + * base a layer copy needs, before any rendering.
@@ -345,9 +346,11 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +#define C_ATTRBUF       0x080
 +#define C_TILERCTX      0x0c0
 +#define C_HEAP          0x100
-+#define C_JOB           0x140
-+#define C_VSBLOB        0x300
-+#define C_TLS           0x3a0
++#define C_TILERJOB      0x140
++#define C_IVJOB         0x240
++#define C_VSBLOB        0x3c0
++#define C_VIEWPORT      0x480
++#define C_TLS           0x4c0
 +
 +static void
 +gpu_copy_test(vm_offset_t gpu)
@@ -401,23 +404,37 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +	put32(d, C_TILERCTX + 0x0c, 63u | (63u << 16));
 +	put64(d, C_TILERCTX + 0x18, COPY_VA + C_HEAP);
 +
++	/* Tiler job (type 7) first, with the same tiler context and heap. Its
++	 * next job is the indexed vertex job (set before the second run). It has
++	 * no fragment work and no render target. */
++	put32(d, C_TILERJOB + 0x10, 1u | (7u << 1) | (1u << 16));
++	put64(d, C_TILERJOB + 0x18, 0);
++	put64(d, C_TILERJOB + 0x48, COPY_VA + C_TILERCTX);
++	put32(d, C_TILERJOB + 0x80, 1u | (1u << 1));     /* draw flags */
++	put64(d, C_TILERJOB + 0xe0, COPY_VA + C_VIEWPORT);
++
++	/* Viewport: 64x64, depth 0..1. */
++	put32(d, C_VIEWPORT + 0x08, 0x42800000);
++	put32(d, C_VIEWPORT + 0x0c, 0x42800000);
++	put32(d, C_VIEWPORT + 0x14, 0x3f800000);
++
 +	/* Indexed vertex job (type 10), no next job, no fragment draw. */
-+	put32(d, C_JOB + 0x10, 1u | (10u << 1) | (1u << 16));
-+	put32(d, C_JOB + 0x20, 2);                       /* 3 vertices */
-+	put32(d, C_JOB + 0x24, (32u << 22) | (2u << 28));
-+	put32(d, C_JOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
-+	put32(d, C_JOB + 0x34, 2);                       /* 1 triangle */
-+	put32(d, C_JOB + 0x40, 0x3f800000);              /* primitive size 1.0f */
-+	put64(d, C_JOB + 0x48, COPY_VA + C_TILERCTX);
++	put32(d, C_IVJOB + 0x10, 1u | (10u << 1) | (1u << 16));
++	put32(d, C_IVJOB + 0x20, 2);                     /* 3 vertices */
++	put32(d, C_IVJOB + 0x24, (32u << 22) | (2u << 28));
++	put32(d, C_IVJOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
++	put32(d, C_IVJOB + 0x34, 2);                     /* 1 triangle */
++	put32(d, C_IVJOB + 0x40, 0x3f800000);            /* primitive size 1.0f */
++	put64(d, C_IVJOB + 0x48, COPY_VA + C_TILERCTX);
 +
 +	/* Vertex draw: vertex state, attribute buffers, attributes, position. */
-+	put32(d, C_JOB + 0x100, 1u | (1u << 1));
-+	put64(d, C_JOB + 0x118, 0);                      /* no uniform buffers */
-+	put64(d, C_JOB + 0x130, 0);                      /* no push uniforms */
-+	put64(d, C_JOB + 0x138, COPY_VA + C_VS_RSD);
-+	put64(d, C_JOB + 0x140, COPY_VA + C_ATTRBUF);
-+	put64(d, C_JOB + 0x148, COPY_VA + C_ATTR);
-+	put64(d, C_JOB + 0x170, COPY_VA + C_TLS);        /* thread storage */
++	put32(d, C_IVJOB + 0x100, 1u | (1u << 1));
++	put64(d, C_IVJOB + 0x118, 0);                    /* no uniform buffers */
++	put64(d, C_IVJOB + 0x130, 0);                    /* no push uniforms */
++	put64(d, C_IVJOB + 0x138, COPY_VA + C_VS_RSD);
++	put64(d, C_IVJOB + 0x140, COPY_VA + C_ATTRBUF);
++	put64(d, C_IVJOB + 0x148, COPY_VA + C_ATTR);
++	put64(d, C_IVJOB + 0x170, COPY_VA + C_TLS);      /* thread storage */
 +
 +	/* Thread storage: no TLS and no workgroup memory. */
 +	put32(d, C_TLS + 0x04, 31);
@@ -431,16 +448,30 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +	}
 +	dcache_civac(mem, COPY_PAGES * PAGE_SIZE);
 +
++	uint32_t cores = rd(gpu, GPU_SHADER_PRESENT_LO) | rd(gpu, GPU_TILER_PRESENT_LO);
++
++	/* Test 1: the tiler job alone. */
++	put64(d, C_TILERJOB + 0x18, 0);
++	dcache_civac(mem, COPY_PAGES * PAGE_SIZE);
 +	gpu_power_up(gpu);
 +	as_install(gpu, pa);
-+	uint32_t cores = rd(gpu, GPU_SHADER_PRESENT_LO) | rd(gpu, GPU_TILER_PRESENT_LO);
-+	uint32_t raw = js_run(gpu, 1, COPY_VA + C_JOB, cores);
++	uint32_t raw = js_run(gpu, 1, COPY_VA + C_TILERJOB, cores);
++	LOG("copy: tiler alone irq raw %#x JS1 status %#x head %#x exception %#x", raw,
++	    rd(gpu, JS(1, JS_STATUS)), rd(gpu, JS(1, JS_HEAD_LO)), d[C_TILERJOB / 4]);
++
++	/* Test 2: the tiler job, then the indexed vertex job. */
++	put64(d, C_TILERJOB + 0x18, COPY_VA + C_IVJOB);
++	dcache_civac(mem, COPY_PAGES * PAGE_SIZE);
++	gpu_power_up(gpu);
++	as_install(gpu, pa);
++	raw = js_run(gpu, 1, COPY_VA + C_TILERJOB, cores);
 +	dcache_civac((vm_offset_t)dst, 64);
-+	LOG("copy: irq raw %#x JS1 status %#x head %#x fault %#x at %#x%08x", raw,
++	LOG("copy: tiler+vertex irq raw %#x JS1 status %#x head %#x fault %#x at %#x%08x", raw,
 +	    rd(gpu, JS(1, JS_STATUS)), rd(gpu, JS(1, JS_HEAD_LO)),
 +	    rd(gpu, MMU_AS0 + AS_FAULTSTATUS), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI),
 +	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO));
-+	LOG("copy: job exception %#x, dest %#x %#x %#x %#x %#x %#x (%s)", d[C_JOB / 4],
++	LOG("copy: exception tiler %#x vertex %#x, dest %#x %#x %#x %#x %#x %#x (%s)",
++	    d[C_TILERJOB / 4], d[C_IVJOB / 4],
 +	    dst[0], dst[1], dst[2], dst[3], dst[4], dst[5],
 +	    dst[0] == src[0] && dst[1] == src[1] && dst[2] == src[2] &&
 +	    dst[3] == src[3] && dst[4] == src[4] && dst[5] == src[5]
@@ -452,7 +483,7 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +707,15 @@
+@@ -277,9 +738,15 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
