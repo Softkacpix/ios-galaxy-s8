@@ -1,7 +1,17 @@
 diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
---- a/bsd/dev/s8_gpu.c	2026-12-21 00:37:19.204336221 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-22 11:27:30.644651747 +0100
-@@ -24,6 +24,8 @@
+--- a/bsd/dev/s8_gpu.c	2026-12-22 14:05:27.180750215 +0100
++++ b/bsd/dev/s8_gpu.c	2026-12-22 14:05:43.254295807 +0100
+@@ -12,6 +12,9 @@
+  * ARM_MALI_LPAE and panfrost_mmu.c) and runs one WRITE_VALUE job (Mesa
+  * genxml v6) that stores 0xCAFEBABE into a page the CPU then reads. The clock comes from ACPM (dvfs_g3d, boot-arg
+  * s8g3d=kHz in s8_cpufreq.c), which also sets the voltage.
++ * s8gpu=6 runs the copy test: the vertex shader reads a small buffer and the
++ * hardware writes the result into the position buffer. No fragment job and
++ * no render target, so nothing is drawn.
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -24,6 +27,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
  
@@ -10,7 +20,7 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +208,305 @@
+@@ -206,6 +211,431 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -313,10 +323,136 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
 +}
 +
++/*
++ * The copy test (boot-arg s8gpu=6): the smallest job that reads memory and
++ * writes memory through a shader core. There is no fragment job and no
++ * render target, so nothing is drawn and no pixels change.
++ *
++ * One indexed vertex job (no next job) with only the vertex draw filled:
++ * its vertex shader reads three vec2 attributes from the source buffer and
++ * the hardware writes gl_Position into the position buffer. If the position
++ * buffer holds those values after the job, the GPU copied data. That is the
++ * base a layer copy needs, before any rendering.
++ */
++#define COPY_VA         0x1004000ULL
++#define COPY_SRC_VA     0x1005000ULL
++#define COPY_DST_VA     0x1006000ULL
++#define COPY_HEAP_VA    0x1007000ULL
++#define COPY_PAGES      8
++
++#define C_VS_RSD        0x000
++#define C_ATTR          0x040
++#define C_ATTRBUF       0x080
++#define C_TILERCTX      0x0c0
++#define C_HEAP          0x100
++#define C_JOB           0x140
++#define C_VSBLOB        0x300
++#define C_TLS           0x3a0
++
++static void
++gpu_copy_test(vm_offset_t gpu)
++{
++	vm_offset_t mem = 0;
++
++	if (kmem_alloc_contig(kernel_map, &mem, COPY_PAGES * PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		LOG("copy: no contiguous memory");
++		return;
++	}
++	uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)mem));
++	uint64_t *l0 = (uint64_t *)mem, *l1 = l0 + 512, *l2 = l1 + 512, *l3 = l2 + 512;
++	uint32_t *d = (uint32_t *)(mem + 4 * PAGE_SIZE);
++	volatile uint32_t *src = (volatile uint32_t *)(mem + 5 * PAGE_SIZE);
++	volatile uint32_t *dst = (volatile uint32_t *)(mem + 6 * PAGE_SIZE);
++
++	l0[0] = (pa + 1 * PAGE_SIZE) | PTE_TABLE;
++	l1[0] = (pa + 2 * PAGE_SIZE) | PTE_TABLE;
++	l2[(COPY_VA >> 21) & 511] = (pa + 3 * PAGE_SIZE) | PTE_TABLE;
++	l3[(COPY_VA >> 12) & 511] = (pa + 4 * PAGE_SIZE) | PTE_LEAF;
++	l3[(COPY_SRC_VA >> 12) & 511] = (pa + 5 * PAGE_SIZE) | PTE_LEAF;
++	l3[(COPY_DST_VA >> 12) & 511] = (pa + 6 * PAGE_SIZE) | PTE_LEAF;
++	l3[(COPY_HEAP_VA >> 12) & 511] = (pa + 7 * PAGE_SIZE) | PTE_LEAF;
++
++	memset(d, 0, PAGE_SIZE);
++	memcpy((char *)d + C_VSBLOB, s8gpu_vs_shader_bin, s8gpu_vs_shader_bin_len);
++
++	/* Vertex state: one vec2 attribute, position and id preloads. */
++	put64(d, C_VS_RSD + 0x00, COPY_VA + C_VSBLOB);
++	put32(d, C_VS_RSD + 0x0c, 1u);
++	put32(d, C_VS_RSD + 0x30, 0x6c00);
++
++	/* Attribute 0: RG32F from buffer 0 at offset 0. */
++	put32(d, C_ATTR + 0x00, (1u << 9) | (0xafb08u << 10));
++
++	/* Attribute buffer 0: type 1, source pointer, stride 8, size 24 bytes. */
++	put32(d, C_ATTRBUF + 0x00, 1u | ((uint32_t)COPY_SRC_VA & ~0x3fu));
++	put32(d, C_ATTRBUF + 0x04, 0);
++	put32(d, C_ATTRBUF + 0x08, 8);
++	put32(d, C_ATTRBUF + 0x0c, 24);
++
++	/* Tiler heap: one 4 KB page, bottom at base, top at the end. */
++	put32(d, C_HEAP + 0x04, PAGE_SIZE);
++	put64(d, C_HEAP + 0x08, COPY_HEAP_VA);
++	put64(d, C_HEAP + 0x10, COPY_HEAP_VA);
++	put64(d, C_HEAP + 0x18, COPY_HEAP_VA + PAGE_SIZE);
++
++	/* Tiler context: one 64x64 bin. */
++	put32(d, C_TILERCTX + 0x08, 0x4);
++	put32(d, C_TILERCTX + 0x0c, 63u | (63u << 16));
++	put64(d, C_TILERCTX + 0x18, COPY_VA + C_HEAP);
++
++	/* Indexed vertex job (type 10), no next job, no fragment draw. */
++	put32(d, C_JOB + 0x10, 1u | (10u << 1) | (1u << 16));
++	put32(d, C_JOB + 0x20, 2);                       /* 3 vertices */
++	put32(d, C_JOB + 0x24, (32u << 22) | (2u << 28));
++	put32(d, C_JOB + 0x28, 8u | (1u << 15) | (1u << 16) | (1u << 17) | (6u << 26));
++	put32(d, C_JOB + 0x34, 2);                       /* 1 triangle */
++	put32(d, C_JOB + 0x40, 0x3f800000);              /* primitive size 1.0f */
++	put64(d, C_JOB + 0x48, COPY_VA + C_TILERCTX);
++
++	/* Vertex draw: vertex state, attribute buffers, attributes, position. */
++	put32(d, C_JOB + 0x100, 1u | (1u << 1));
++	put64(d, C_JOB + 0x118, 0);                      /* no uniform buffers */
++	put64(d, C_JOB + 0x130, 0);                      /* no push uniforms */
++	put64(d, C_JOB + 0x138, COPY_VA + C_VS_RSD);
++	put64(d, C_JOB + 0x140, COPY_VA + C_ATTRBUF);
++	put64(d, C_JOB + 0x148, COPY_VA + C_ATTR);
++	put64(d, C_JOB + 0x170, COPY_VA + C_TLS);        /* thread storage */
++
++	/* Thread storage: no TLS and no workgroup memory. */
++	put32(d, C_TLS + 0x04, 31);
++
++	/* Source: the three vertices. Destination: zero. */
++	src[0] = 0xbf800000; src[1] = 0xbf800000;        /* -1, -1 */
++	src[2] = 0x40400000; src[3] = 0xbf800000;        /*  3, -1 */
++	src[4] = 0xbf800000; src[5] = 0x40400000;        /* -1,  3 */
++	for (int i = 0; i < 16; i++) {
++		dst[i] = 0;
++	}
++	dcache_civac(mem, COPY_PAGES * PAGE_SIZE);
++
++	gpu_power_up(gpu);
++	as_install(gpu, pa);
++	uint32_t cores = rd(gpu, GPU_SHADER_PRESENT_LO) | rd(gpu, GPU_TILER_PRESENT_LO);
++	uint32_t raw = js_run(gpu, 1, COPY_VA + C_JOB, cores);
++	dcache_civac((vm_offset_t)dst, 64);
++	LOG("copy: irq raw %#x JS1 status %#x head %#x fault %#x at %#x%08x", raw,
++	    rd(gpu, JS(1, JS_STATUS)), rd(gpu, JS(1, JS_HEAD_LO)),
++	    rd(gpu, MMU_AS0 + AS_FAULTSTATUS), rd(gpu, MMU_AS0 + AS_FAULTADDRESS_HI),
++	    rd(gpu, MMU_AS0 + AS_FAULTADDRESS_LO));
++	LOG("copy: job exception %#x, dest %#x %#x %#x %#x %#x %#x (%s)", d[C_JOB / 4],
++	    dst[0], dst[1], dst[2], dst[3], dst[4], dst[5],
++	    dst[0] == src[0] && dst[1] == src[1] && dst[2] == src[2] &&
++	    dst[3] == src[3] && dst[4] == src[4] && dst[5] == src[5]
++	    ? "THE GPU COPIED IT" : "not copied");
++	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
++}
++
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +578,12 @@
+@@ -277,9 +707,15 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
@@ -324,15 +460,18 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +	if (on >= 3 && on < 5) {
  		gpu_first_job(gpu);
  	}
-+	if (on >= 5) {
++	if (on == 5) {
 +		gpu_render_test(gpu);
++	}
++	if (on >= 6) {
++		gpu_copy_test(gpu);
 +	}
  }
  
  #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
 diff -ruN a/bsd/dev/s8_gpu_shaders.h b/bsd/dev/s8_gpu_shaders.h
 --- a/bsd/dev/s8_gpu_shaders.h	1970-01-01 01:00:00.000000000 +0100
-+++ b/bsd/dev/s8_gpu_shaders.h	2026-12-22 11:27:30.645535609 +0100
++++ b/bsd/dev/s8_gpu_shaders.h	2026-12-22 14:05:43.254346598 +0100
 @@ -0,0 +1,46 @@
 +/* SPDX-License-Identifier: GPL-2.0-only
 + *

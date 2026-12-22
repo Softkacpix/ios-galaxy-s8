@@ -51,6 +51,8 @@ wait_run() {
     case "$state" in
       completed)
         if [ "$conclusion" = success ]; then echo success; return; fi
+        if [ "$conclusion" = cancelled ]; then echo no-runner; return; fi
+        if [ -z "$runner" ]; then echo no-runner; return; fi
         if [ "$steps" = 0 ]; then echo no-runner; return; fi
         echo "failed"; return
         ;;
