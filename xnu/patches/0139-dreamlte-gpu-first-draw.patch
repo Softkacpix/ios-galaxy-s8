@@ -1,17 +1,19 @@
 diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 --- a/bsd/dev/s8_gpu.c	2026-12-22 14:05:27.180750215 +0100
-+++ b/bsd/dev/s8_gpu.c	2026-12-22 16:24:38.467884498 +0100
-@@ -12,6 +12,9 @@
++++ b/bsd/dev/s8_gpu.c	2026-12-22 17:48:41.712066828 +0100
+@@ -12,6 +12,11 @@
   * ARM_MALI_LPAE and panfrost_mmu.c) and runs one WRITE_VALUE job (Mesa
   * genxml v6) that stores 0xCAFEBABE into a page the CPU then reads. The clock comes from ACPM (dvfs_g3d, boot-arg
   * s8g3d=kHz in s8_cpufreq.c), which also sets the voltage.
 + * s8gpu=6 runs the copy test: the vertex shader reads a small buffer and the
 + * hardware writes the result into the position buffer. No fragment job and
 + * no render target, so nothing is drawn.
++ * s8gpu=7 runs the job type sweep: one plain job of every type, to show which
++ * types the job slot starts at all.
   */
  #include <sys/param.h>
  #include <sys/systm.h>
-@@ -24,6 +27,8 @@
+@@ -24,6 +29,8 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
  
@@ -20,7 +22,7 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
  extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
  
-@@ -206,6 +211,462 @@
+@@ -206,6 +213,524 @@
  	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
  }
  
@@ -480,10 +482,72 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
 +}
 +
++/*
++ * The job type sweep (boot-arg s8gpu=7): one plain job of every type on slot
++ * 1, each time after a fresh GPU reset. The job is only a header at the start
++ * of a page and a zeroed payload, so the test shows which job types the slot
++ * starts at all. Type 2 writes 0xfeedface into the target page, so a started
++ * job shows there. The other types need more descriptors to do real work;
++ * this run only asks if the slot starts them.
++ */
++#define JT_VA   0x1004000ULL
++#define JT_TGT  0x1005000ULL
++#define JT_PAGES 8
++
++static void
++gpu_jobtype_test(vm_offset_t gpu)
++{
++	static const char *names[] = { "zero", "zero", "write value", "cache flush",
++	    "compute", "vertex", "geometry", "tiler", "fused", "fragment",
++	    "indexed vertex" };
++	vm_offset_t mem = 0;
++
++	if (kmem_alloc_contig(kernel_map, &mem, JT_PAGES * PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		LOG("jobtype: no contiguous memory");
++		return;
++	}
++	uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)mem));
++	uint64_t *l0 = (uint64_t *)mem, *l1 = l0 + 512, *l2 = l1 + 512, *l3 = l2 + 512;
++	uint32_t *d = (uint32_t *)(mem + 4 * PAGE_SIZE);
++	volatile uint32_t *tgt = (volatile uint32_t *)(mem + 5 * PAGE_SIZE);
++
++	l0[0] = (pa + 1 * PAGE_SIZE) | PTE_TABLE;
++	l1[0] = (pa + 2 * PAGE_SIZE) | PTE_TABLE;
++	l2[(JT_VA >> 21) & 511] = (pa + 3 * PAGE_SIZE) | PTE_TABLE;
++	l3[(JT_VA >> 12) & 511] = (pa + 4 * PAGE_SIZE) | PTE_LEAF;
++	l3[(JT_TGT >> 12) & 511] = (pa + 5 * PAGE_SIZE) | PTE_LEAF;
++
++	uint32_t cores = rd(gpu, GPU_SHADER_PRESENT_LO) | rd(gpu, GPU_TILER_PRESENT_LO);
++	for (uint32_t type = 2; type <= 10; type++) {
++		memset(d, 0, PAGE_SIZE);
++		put32(d, 0x10, 1u | (type << 1) | (1u << 16));
++		if (type == 2) {                         /* write value, immediate 32 */
++			put64(d, 0x20, JT_TGT);
++			put32(d, 0x28, 6);
++			put64(d, 0x30, 0xfeedface);
++		}
++		if (type == 3) {                         /* cache flush: L2 clean + invalidate */
++			put32(d, 0x24, 0x3);
++		}
++		tgt[0] = 0x11111111;
++		dcache_civac(mem, JT_PAGES * PAGE_SIZE);
++		gpu_power_up(gpu);
++		as_install(gpu, pa);
++		uint32_t raw = js_run(gpu, 1, JT_VA, cores);
++		dcache_civac((vm_offset_t)tgt, 64);
++		LOG("jobtype %u %s: irq raw %#x JS1 status %#x head %#x exception %#x faultptr %#x%08x target %#x",
++		    type, names[type], raw, rd(gpu, JS(1, JS_STATUS)), rd(gpu, JS(1, JS_HEAD_LO)),
++		    d[0], d[2], d[3], tgt[0]);
++	}
++	wr(gpu, JOB_INT_CLEAR, 0xffffffffu);
++	wr(gpu, MMU_INT_CLEAR, 0xffffffffu);
++}
++
  static void
  gpu_power_up(vm_offset_t gpu)
  {
-@@ -277,9 +738,15 @@
+@@ -277,9 +802,18 @@
  	if (on >= 2) {
  		gpu_power_up(gpu);
  	}
@@ -496,6 +560,9 @@ diff -ruN a/bsd/dev/s8_gpu.c b/bsd/dev/s8_gpu.c
 +	}
 +	if (on >= 6) {
 +		gpu_copy_test(gpu);
++	}
++	if (on >= 7) {
++		gpu_jobtype_test(gpu);
 +	}
  }
  
