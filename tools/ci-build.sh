@@ -30,13 +30,25 @@ export GH_REPO="$REPO"
 ghr() { gh "$@"; }
 
 dispatch() {
-  local label=$1
+  local label=$1 before id i
+  # The new run does not show up in the list at once, and the newest run
+  # before the dispatch is the one that is already done. Compare ids.
+  before=$(ghr run list --workflow="$WORKFLOW" --branch "$REF" --limit 1 \
+    --json databaseId --jq '.[0].databaseId')
   ghr workflow run "$WORKFLOW" --ref "$REF" \
     -f machine_config=A5XELTE -f kernel_config=DEVELOPMENT \
     -f keep_going=true -f runs_on="$label" >/dev/null || return 1
-  sleep 5
-  ghr run list --workflow="$WORKFLOW" --branch "$REF" --limit 1 \
-    --json databaseId --jq '.[0].databaseId'
+  for i in $(seq 1 12); do
+    sleep 5
+    id=$(ghr run list --workflow="$WORKFLOW" --branch "$REF" --limit 1 \
+      --json databaseId --jq '.[0].databaseId')
+    if [ -n "$id" ] && [ "$id" != "$before" ]; then
+      echo "$id"
+      return 0
+    fi
+  done
+  say "dispatch: no new run appeared for label $label"
+  return 1
 }
 
 # Prints: no-runner | running | success | failed <exit>
